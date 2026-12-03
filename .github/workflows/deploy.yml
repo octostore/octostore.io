@@ -83,6 +83,9 @@ jobs:
           [[ "$EXPECTED_ASSET_SHA" =~ ^[0-9a-f]{64}$ ]]
           PREVIOUS_TAG=""
           while IFS=$'\t' read -r DEPLOYMENT_ID DEPLOYMENT_REF; do
+            if [[ ! "$DEPLOYMENT_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              continue
+            fi
             STATUS=$(gh api \
               "repos/${{ github.repository }}/deployments/$DEPLOYMENT_ID/statuses?per_page=1" \
               --jq '.[0].state // ""')
