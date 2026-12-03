@@ -1,21 +1,25 @@
 use crate::{
     elections::{CampaignResponse, CreateElectionResponse, ElectionStatusResponse, ResignResponse},
     models::{
-        AcquireLockResponse, CreateSessionResponse, KeepAliveResponse, LockStatusResponse,
-        RenewLockResponse,
+        validate_max_holders, validate_metadata, AcquireLockResponse, AgentProvisionResponse,
+        ClaimAnyLockResponse, CreateSessionResponse, HandoffLockResponse, KeepAliveResponse,
+        LockStatusResponse, RenewLockResponse,
     },
 };
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use futures::{Future, StreamExt};
 use rand::Rng;
 use reqwest::{Client, Response, StatusCode, Url};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use std::{
     env,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     time::{Duration, Instant},
 };
@@ -62,6 +66,15 @@ pub enum Command {
     Election(ElectionArgs),
     /// Give one process temporary ownership of one exact item.
     Lock(LockArgs),
+    /// Acquire an election or lock and supervise a child command while authority holds.
+    #[command(alias = "supervise")]
+    Run(crate::supervisor::RunArgs),
+    /// Run a native stdio JSON-RPC 2.0 MCP server for agent tool use.
+    Mcp(crate::mcp::McpArgs),
+    /// Create an online, compacted SQLite backup using VACUUM INTO.
+    Backup(BackupArgs),
+    /// Provision or inspect an autonomous Ed25519 agent identity.
+    Auth(AuthArgs),
 }
 
 #[derive(Debug, Args)]
@@ -96,6 +109,10 @@ pub enum LockCommand {
     Status(LockTargetArgs),
     /// Reconcile current state after each best-effort watch signal.
     Watch(LockTargetArgs),
+    /// Atomically claim the first free lock from a list of candidate names.
+    ClaimAny(LockClaimAnyArgs),
+    /// Atomically transfer an active lease to another user or agent.
+    Handoff(LockHandoffArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -174,6 +191,12 @@ pub struct LockHoldArgs {
     /// Lease duration in seconds.
     #[arg(long, default_value_t = 120)]
     pub ttl: u32,
+    /// Counting semaphore capacity (1 = exclusive mutex, 2..=1000 = semaphore).
+    #[arg(long, default_value_t = 1)]
+    pub max_holders: u32,
+    /// Optional metadata attached to the lease (up to 1024 characters).
+    #[arg(long)]
+    pub metadata: Option<String>,
     /// Stop waiting after this duration; bare integers are seconds; wait indefinitely when omitted.
     #[arg(long)]
     pub acquire_timeout: Option<String>,
@@ -188,6 +211,119 @@ pub struct LockHoldArgs {
     pub json: bool,
     #[command(flatten)]
     pub timeouts: TimeoutArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LockClaimAnyArgs {
+    /// Candidate lock names to try in order (1..=50).
+    #[arg(required = true, num_args = 1..=50)]
+    pub names: Vec<String>,
+    /// Lease duration in seconds.
+    #[arg(long, default_value_t = 120)]
+    pub ttl: u32,
+    /// Optional metadata attached to the claimed lease.
+    #[arg(long)]
+    pub metadata: Option<String>,
+    /// Optional post-release lock delay in seconds.
+    #[arg(long)]
+    pub lock_delay: Option<u32>,
+    /// Required OctoStore authority. Overrides OCTOSTORE_URL.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Permit credentials over cleartext HTTP to a non-loopback development server.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub timeouts: TimeoutArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LockHandoffArgs {
+    /// Lock name to hand off.
+    pub name: String,
+    /// Current lease UUID (or set OCTOSTORE_LEASE_ID).
+    #[arg(long)]
+    pub lease_id: Option<Uuid>,
+    /// Target username, user UUID, or agent fingerprint. Omit to rotate lease for self.
+    #[arg(long)]
+    pub to_user: Option<String>,
+    /// Optional new TTL in seconds for the handed-off lease.
+    #[arg(long)]
+    pub ttl: Option<u32>,
+    /// Optional replacement metadata for the handed-off lease.
+    #[arg(long)]
+    pub metadata: Option<String>,
+    /// Required OctoStore authority. Overrides OCTOSTORE_URL.
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Permit credentials over cleartext HTTP to a non-loopback development server.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub timeouts: TimeoutArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BackupArgs {
+    /// Destination path for the compacted SQLite backup (must not already exist).
+    pub output: PathBuf,
+    /// Source SQLite database path (defaults to DATABASE_URL or ./octostore.db).
+    #[arg(long)]
+    pub source: Option<PathBuf>,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    pub command: AuthCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuthCommand {
+    /// Generate or reuse a local Ed25519 keypair and provision an autonomous agent namespace.
+    Init(AuthInitArgs),
+    /// Show the configured local agent identity without printing the bearer token.
+    Status(AuthStatusArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuthInitArgs {
+    /// OctoStore authority. Overrides OCTOSTORE_URL (defaults to https://api.octostore.io).
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Optional label identifying this client (e.g. claude-code, cursor, codex).
+    #[arg(long)]
+    pub client: Option<String>,
+    /// Override config directory (defaults to OCTOSTORE_CONFIG_DIR or ~/.config/octostore).
+    #[arg(long)]
+    pub config_dir: Option<PathBuf>,
+    /// Permit credentials over cleartext HTTP to a non-loopback development server.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    /// Emit machine-readable JSON (never includes raw bearer token).
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub timeouts: TimeoutArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuthStatusArgs {
+    /// Override config directory (defaults to OCTOSTORE_CONFIG_DIR or ~/.config/octostore).
+    #[arg(long)]
+    pub config_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON (never includes raw bearer token).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -588,6 +724,15 @@ pub async fn run(command: Command) -> i32 {
             LockCommand::Hold(args) => lock_hold(args).await,
             LockCommand::Status(args) => lock_status(args).await,
             LockCommand::Watch(args) => lock_watch(args).await,
+            LockCommand::ClaimAny(args) => lock_claim_any(args).await,
+            LockCommand::Handoff(args) => lock_handoff(args).await,
+        },
+        Command::Run(args) => crate::supervisor::run_supervised(args).await,
+        Command::Mcp(args) => crate::mcp::run_mcp(args).await,
+        Command::Backup(args) => run_backup(args),
+        Command::Auth(args) => match args.command {
+            AuthCommand::Init(args) => auth_init(args).await,
+            AuthCommand::Status(args) => auth_status(args),
         },
     }
 }
@@ -636,7 +781,7 @@ fn runtime_options(
     })
 }
 
-fn client_builder_with_trust() -> Result<reqwest::ClientBuilder, String> {
+pub(crate) fn client_builder_with_trust() -> Result<reqwest::ClientBuilder, String> {
     // API redirects are never part of the CLI contract. Refusing them also
     // ensures a bearer credential cannot cross a transport boundary that was
     // not validated by `validate_server` (including HTTPS-to-HTTP downgrades).
@@ -663,7 +808,10 @@ fn client_builder_with_trust() -> Result<reqwest::ClientBuilder, String> {
     Ok(builder)
 }
 
-fn resolve_server(explicit: Option<&str>, require_explicit_server: bool) -> Result<String, String> {
+pub(crate) fn resolve_server(
+    explicit: Option<&str>,
+    require_explicit_server: bool,
+) -> Result<String, String> {
     if let Some(server) = explicit {
         return Ok(server.to_string());
     }
@@ -679,7 +827,7 @@ fn resolve_server(explicit: Option<&str>, require_explicit_server: bool) -> Resu
     }
 }
 
-fn validate_server(
+pub(crate) fn validate_server(
     server: &str,
     capability_bearing: bool,
     allow_insecure_http: bool,
@@ -720,7 +868,7 @@ fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-fn parse_duration(value: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(value: &str) -> Result<Duration, String> {
     let value = value.trim();
     let (number, multiplier) = if let Some(number) = value.strip_suffix("ms") {
         (number, 1u64)
@@ -1886,7 +2034,48 @@ fn print_lock_status(status: &LockStatusResponse, runtime: &RuntimeOptions, toke
     }
 }
 
-fn read_token() -> Result<String, String> {
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredAgentConfig {
+    agent_id: Uuid,
+    namespace: String,
+    fingerprint: String,
+    server: String,
+    token: String,
+    claimed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim_expires_at: Option<DateTime<Utc>>,
+    max_active_locks: usize,
+}
+
+pub(crate) fn default_agent_config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = env::var("OCTOSTORE_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("octostore"));
+        }
+    }
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").join("octostore"))
+}
+
+fn load_default_agent_token() -> Option<String> {
+    let path = default_agent_config_dir()?.join("agent.json");
+    if !path.exists() {
+        return None;
+    }
+    let contents = read_token_file(&path).ok()?;
+    let config: StoredAgentConfig = serde_json::from_str(&contents).ok()?;
+    validate_token(config.token).ok()
+}
+
+pub(crate) fn read_token() -> Result<String, String> {
     if let Ok(path) = env::var("OCTOSTORE_TOKEN_FILE") {
         if path == "-" {
             let mut token = String::new();
@@ -1902,6 +2091,9 @@ fn read_token() -> Result<String, String> {
             "octostore: warning: OCTOSTORE_TOKEN may be visible to same-user process inspection; prefer OCTOSTORE_TOKEN_FILE"
         );
         return validate_token(token);
+    }
+    if let Some(token) = load_default_agent_token() {
+        return Ok(token);
     }
     Err("lock commands require OCTOSTORE_TOKEN_FILE or OCTOSTORE_TOKEN".to_string())
 }
@@ -1969,6 +2161,12 @@ fn read_token_file(path: &Path) -> Result<String, String> {
 async fn lock_hold(args: LockHoldArgs) -> i32 {
     if let Err(error) = validate_ttl(args.ttl, 1, 3_600) {
         return usage_error(error);
+    }
+    if let Err(error) = validate_max_holders(args.max_holders) {
+        return usage_error(error.to_string());
+    }
+    if let Err(error) = validate_metadata(&args.metadata) {
+        return usage_error(error.to_string());
     }
     let deadline = match acquisition_deadline(args.acquire_timeout.as_deref()) {
         Ok(deadline) => deadline,
@@ -2163,6 +2361,17 @@ async fn lock_hold(args: LockHoldArgs) -> i32 {
             Ok(deadline) => deadline,
             Err(code) => return code,
         };
+        let mut acquire_body = json!({
+            "ttl_seconds": args.ttl,
+            "session_id": session.session_id,
+            "ephemeral": true
+        });
+        if args.max_holders > 1 {
+            acquire_body["max_holders"] = json!(args.max_holders);
+        }
+        if let Some(ref metadata) = args.metadata {
+            acquire_body["metadata"] = json!(metadata);
+        }
         let request = async {
             parse_response::<AcquireLockResponse>(
                 runtime
@@ -2172,11 +2381,7 @@ async fn lock_hold(args: LockHoldArgs) -> i32 {
                         &format!("/locks/{}/acquire", encoded(&args.name)),
                     ))
                     .bearer_auth(&token)
-                    .json(&json!({
-                        "ttl_seconds": args.ttl,
-                        "session_id": session.session_id,
-                        "ephemeral": true
-                    }))
+                    .json(&acquire_body)
                     .send()
                     .await,
                 &[StatusCode::OK, StatusCode::CONFLICT],
@@ -3161,6 +3366,419 @@ fn append_sse_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<usize, ()> {
     Ok(append_len)
 }
 
+async fn lock_claim_any(args: LockClaimAnyArgs) -> i32 {
+    if let Err(error) = validate_ttl(args.ttl, 1, 3_600) {
+        return usage_error(error);
+    }
+    if let Err(error) = validate_metadata(&args.metadata) {
+        return usage_error(error.to_string());
+    }
+    if args.names.is_empty() || args.names.len() > 50 {
+        return usage_error("claim-any requires between 1 and 50 lock names");
+    }
+    let runtime = match runtime_options(
+        args.server.as_deref(),
+        &args.timeouts,
+        true,
+        true,
+        args.allow_insecure_http,
+        args.json,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => return usage_error(error),
+    };
+    let token = match read_token() {
+        Ok(token) => token,
+        Err(error) => return usage_error(error),
+    };
+    let mut body = json!({
+        "names": args.names,
+        "ttl_seconds": args.ttl,
+    });
+    if let Some(ref metadata) = args.metadata {
+        body["metadata"] = json!(metadata);
+    }
+    if let Some(delay) = args.lock_delay {
+        body["lock_delay_seconds"] = json!(delay);
+    }
+    let response = parse_response::<ClaimAnyLockResponse>(
+        runtime
+            .client
+            .post(endpoint(&runtime.server, "/locks/claim-any"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await,
+        &[StatusCode::OK, StatusCode::CONFLICT],
+    )
+    .await;
+    match response {
+        Ok(
+            ref claimed @ ClaimAnyLockResponse::Claimed {
+                ref name,
+                fencing_token,
+                expires_at,
+                ..
+            },
+        ) => {
+            if runtime.json {
+                let mut value = serde_json::to_value(claimed).expect("claim response serializes");
+                redact_json_strings(&mut value, Some(&token));
+                println!(
+                    "{}",
+                    serde_json::to_string(&value).expect("redacted claim response serializes")
+                );
+            } else {
+                println!(
+                    "claimed {} · term {} · expires {} · authority {}",
+                    terminal_safe(&redact_text(name, Some(&token))),
+                    fencing_token,
+                    expires_at.to_rfc3339(),
+                    terminal_safe(&runtime.server)
+                );
+            }
+            EXIT_OK
+        }
+        Ok(
+            ref held @ ClaimAnyLockResponse::AllHeld {
+                checked,
+                retry_after_ms,
+            },
+        ) => {
+            print_value(held, runtime.json, || {
+                println!("all_held · checked {checked} · retry in {retry_after_ms}ms");
+            });
+            EXIT_ACQUIRE_TIMEOUT
+        }
+        Err(error) => software_error(error.diagnostic_redacting(Some(&token))),
+    }
+}
+
+async fn lock_handoff(args: LockHandoffArgs) -> i32 {
+    if let Some(ttl) = args.ttl {
+        if let Err(error) = validate_ttl(ttl, 1, 3_600) {
+            return usage_error(error);
+        }
+    }
+    if let Err(error) = validate_metadata(&args.metadata) {
+        return usage_error(error.to_string());
+    }
+    let lease_id = match args.lease_id {
+        Some(id) => id,
+        None => match env::var("OCTOSTORE_LEASE_ID") {
+            Ok(raw) => match Uuid::parse_str(raw.trim()) {
+                Ok(id) => id,
+                Err(_) => return usage_error("OCTOSTORE_LEASE_ID is not a valid UUID"),
+            },
+            Err(_) => return usage_error("lock handoff requires --lease-id or OCTOSTORE_LEASE_ID"),
+        },
+    };
+    let runtime = match runtime_options(
+        args.server.as_deref(),
+        &args.timeouts,
+        true,
+        true,
+        args.allow_insecure_http,
+        args.json,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => return usage_error(error),
+    };
+    let token = match read_token() {
+        Ok(token) => token,
+        Err(error) => return usage_error(error),
+    };
+    let mut body = json!({ "lease_id": lease_id });
+    if let Some(ref to_user) = args.to_user {
+        body["to_user"] = json!(to_user);
+    }
+    if let Some(ttl) = args.ttl {
+        body["ttl_seconds"] = json!(ttl);
+    }
+    if let Some(ref metadata) = args.metadata {
+        body["metadata"] = json!(metadata);
+    }
+    let response = parse_response::<HandoffLockResponse>(
+        runtime
+            .client
+            .post(endpoint(
+                &runtime.server,
+                &format!("/locks/{}/handoff", encoded(&args.name)),
+            ))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await,
+        &[StatusCode::OK],
+    )
+    .await;
+    match response {
+        Ok(ref handed) => {
+            if runtime.json {
+                let mut value = serde_json::to_value(handed).expect("handoff response serializes");
+                redact_json_strings(&mut value, Some(&token));
+                println!(
+                    "{}",
+                    serde_json::to_string(&value).expect("redacted handoff response serializes")
+                );
+            } else {
+                println!(
+                    "handed off {} · holder {} · term {} · expires {}",
+                    terminal_safe(&redact_text(&handed.name, Some(&token))),
+                    handed.holder_id,
+                    handed.fencing_token,
+                    handed.expires_at.to_rfc3339()
+                );
+            }
+            EXIT_OK
+        }
+        Err(error) => software_error(error.diagnostic_redacting(Some(&token))),
+    }
+}
+
+fn run_backup(args: BackupArgs) -> i32 {
+    let source = args.source.unwrap_or_else(|| {
+        env::var("DATABASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./octostore.db"))
+    });
+    match crate::store::backup_database(&source, &args.output) {
+        Ok(()) => {
+            let size_bytes = std::fs::metadata(&args.output)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let payload = json!({
+                "status": "ok",
+                "source": source.display().to_string(),
+                "output": args.output.display().to_string(),
+                "size_bytes": size_bytes,
+            });
+            print_value(&payload, args.json, || {
+                println!(
+                    "backup written: {} ({size_bytes} bytes)",
+                    args.output.display()
+                );
+            });
+            EXIT_OK
+        }
+        Err(error) => software_error(error.to_string()),
+    }
+}
+
+fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create directory {}: {error}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("could not chmod 600 {}: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn load_or_create_agent_keypair(key_path: &Path) -> Result<Ed25519KeyPair, String> {
+    if key_path.exists() {
+        let pkcs8 = std::fs::read(key_path)
+            .map_err(|error| format!("could not read {}: {error}", key_path.display()))?;
+        Ed25519KeyPair::from_pkcs8(&pkcs8)
+            .map_err(|_| format!("invalid Ed25519 PKCS#8 key in {}", key_path.display()))
+    } else {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| "failed to generate Ed25519 keypair".to_string())?;
+        write_owner_only_file(key_path, pkcs8.as_ref())?;
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+            .map_err(|_| "failed to load generated Ed25519 keypair".to_string())
+    }
+}
+
+async fn auth_init(args: AuthInitArgs) -> i32 {
+    let runtime = match runtime_options(
+        args.server.as_deref(),
+        &args.timeouts,
+        false,
+        true,
+        args.allow_insecure_http,
+        args.json,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => return usage_error(error),
+    };
+    let config_dir = match args.config_dir.or_else(default_agent_config_dir) {
+        Some(dir) => dir,
+        None => return usage_error(
+            "could not determine config directory; pass --config-dir or set OCTOSTORE_CONFIG_DIR",
+        ),
+    };
+    let key_path = config_dir.join("agent.key");
+    let config_path = config_dir.join("agent.json");
+    let token_path = config_dir.join("token");
+
+    let keypair = match load_or_create_agent_keypair(&key_path) {
+        Ok(kp) => kp,
+        Err(error) => return software_error(error),
+    };
+    let public_key_b64 =
+        base64::engine::general_purpose::STANDARD.encode(keypair.public_key().as_ref());
+    let timestamp_unix = Utc::now().timestamp();
+    let message = format!("octostore-agent-v1:{public_key_b64}:{timestamp_unix}");
+    let signature_b64 =
+        base64::engine::general_purpose::STANDARD.encode(keypair.sign(message.as_bytes()).as_ref());
+    let client_name = args.client.unwrap_or_else(|| "octostore-cli".to_string());
+
+    let response = parse_response::<AgentProvisionResponse>(
+        runtime
+            .client
+            .post(endpoint(&runtime.server, "/auth/agent"))
+            .json(&json!({
+                "public_key": public_key_b64,
+                "timestamp_unix": timestamp_unix,
+                "signature": signature_b64,
+                "client": client_name,
+            }))
+            .send()
+            .await,
+        &[StatusCode::OK, StatusCode::CREATED],
+    )
+    .await;
+
+    let provisioned = match response {
+        Ok(p) => p,
+        Err(error) => return software_error(error.diagnostic()),
+    };
+
+    let stored = StoredAgentConfig {
+        agent_id: provisioned.agent_id,
+        namespace: provisioned.namespace.clone(),
+        fingerprint: provisioned.fingerprint.clone(),
+        server: runtime.server.clone(),
+        token: provisioned.token.clone(),
+        claimed: provisioned.claimed,
+        claim_url: provisioned.claim_url.clone(),
+        claim_expires_at: provisioned.claim_expires_at,
+        max_active_locks: provisioned.max_active_locks,
+    };
+    let stored_json = match serde_json::to_vec_pretty(&stored) {
+        Ok(bytes) => bytes,
+        Err(error) => return software_error(format!("failed to serialize agent config: {error}")),
+    };
+    if let Err(error) = write_owner_only_file(&config_path, &stored_json) {
+        return software_error(error);
+    }
+    if let Err(error) =
+        write_owner_only_file(&token_path, format!("{}\n", provisioned.token).as_bytes())
+    {
+        return software_error(error);
+    }
+
+    // Never emit the raw bearer token on stdout.
+    let public_summary = json!({
+        "agent_id": provisioned.agent_id,
+        "namespace": provisioned.namespace,
+        "fingerprint": provisioned.fingerprint,
+        "server": runtime.server,
+        "claimed": provisioned.claimed,
+        "claim_url": provisioned.claim_url,
+        "claim_expires_at": provisioned.claim_expires_at,
+        "max_active_locks": provisioned.max_active_locks,
+        "config_path": config_path.display().to_string(),
+        "token_file": token_path.display().to_string(),
+    });
+    print_value(&public_summary, runtime.json, || {
+        println!(
+            "namespace: {} (fingerprint {})",
+            terminal_safe(&provisioned.namespace),
+            terminal_safe(&provisioned.fingerprint)
+        );
+        println!("authority: {}", terminal_safe(&runtime.server));
+        println!("token_file: {} (mode 0600)", token_path.display());
+        if let Some(ref url) = provisioned.claim_url {
+            println!("claim_url: {}", terminal_safe(url));
+        } else if provisioned.claimed {
+            println!("status: claimed");
+        }
+    });
+    EXIT_OK
+}
+
+fn auth_status(args: AuthStatusArgs) -> i32 {
+    let config_dir = match args.config_dir.or_else(default_agent_config_dir) {
+        Some(dir) => dir,
+        None => return usage_error(
+            "could not determine config directory; pass --config-dir or set OCTOSTORE_CONFIG_DIR",
+        ),
+    };
+    let config_path = config_dir.join("agent.json");
+    let token_path = config_dir.join("token");
+    if !config_path.exists() {
+        return software_error(format!(
+            "no agent identity found at {} (run `octostore auth init`)",
+            config_path.display()
+        ));
+    }
+    let contents = match read_token_file(&config_path) {
+        Ok(c) => c,
+        Err(error) => return software_error(error),
+    };
+    let stored: StoredAgentConfig = match serde_json::from_str(&contents) {
+        Ok(s) => s,
+        Err(error) => return software_error(format!("invalid agent config: {error}")),
+    };
+    let summary = json!({
+        "agent_id": stored.agent_id,
+        "namespace": stored.namespace,
+        "fingerprint": stored.fingerprint,
+        "server": stored.server,
+        "claimed": stored.claimed,
+        "claim_url": stored.claim_url,
+        "claim_expires_at": stored.claim_expires_at,
+        "max_active_locks": stored.max_active_locks,
+        "config_path": config_path.display().to_string(),
+        "token_file": token_path.display().to_string(),
+    });
+    print_value(&summary, args.json, || {
+        println!(
+            "namespace: {} (fingerprint {})",
+            terminal_safe(&stored.namespace),
+            terminal_safe(&stored.fingerprint)
+        );
+        println!("authority: {}", terminal_safe(&stored.server));
+        println!(
+            "claimed: {} (max_active_locks: {})",
+            stored.claimed, stored.max_active_locks
+        );
+        if let Some(ref url) = stored.claim_url {
+            println!("claim_url: {}", terminal_safe(url));
+        }
+    });
+    EXIT_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3196,11 +3814,197 @@ mod tests {
             vec!["octostore", "election", "status", "shared-room"],
             vec!["octostore", "election", "watch", "shared-room"],
             vec!["octostore", "lock", "hold", "repo/issue-1"],
+            vec![
+                "octostore",
+                "lock",
+                "hold",
+                "pool/gpu",
+                "--max-holders",
+                "4",
+                "--metadata",
+                "worker-1",
+            ],
             vec!["octostore", "lock", "status", "repo/issue-1"],
             vec!["octostore", "lock", "watch", "repo/issue-1"],
+            vec!["octostore", "lock", "claim-any", "shard-1", "shard-2"],
+            vec![
+                "octostore",
+                "lock",
+                "handoff",
+                "repo/issue-1",
+                "--lease-id",
+                "00000000-0000-0000-0000-000000000001",
+                "--to-user",
+                "agent-b",
+            ],
+            vec![
+                "octostore",
+                "run",
+                "election",
+                "shared-room",
+                "--candidate",
+                "agent-a",
+                "--",
+                "true",
+            ],
+            vec![
+                "octostore",
+                "supervise",
+                "lock",
+                "repo/issue-1",
+                "--",
+                "true",
+            ],
+            vec!["octostore", "mcp"],
+            vec!["octostore", "backup", "/tmp/backup.db"],
+            vec!["octostore", "auth", "init"],
+            vec!["octostore", "auth", "status"],
         ] {
-            assert!(Cli::try_parse_from(arguments).is_ok());
+            assert!(
+                Cli::try_parse_from(&arguments).is_ok(),
+                "failed to parse {arguments:?}"
+            );
         }
+    }
+
+    #[test]
+    fn backup_command_creates_compacted_0600_backup_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.db");
+        let dst = dir.path().join("backup.db");
+        {
+            let conn = rusqlite::Connection::open(&src).unwrap();
+            conn.execute("CREATE TABLE demo (id INTEGER PRIMARY KEY)", [])
+                .unwrap();
+            conn.execute("INSERT INTO demo (id) VALUES (42)", [])
+                .unwrap();
+        }
+        let code = run_backup(BackupArgs {
+            output: dst.clone(),
+            source: Some(src.clone()),
+            json: true,
+        });
+        assert_eq!(code, EXIT_OK);
+        assert!(dst.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let verify_conn = rusqlite::Connection::open(&dst).unwrap();
+        let val: i64 = verify_conn
+            .query_row("SELECT id FROM demo", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, 42);
+
+        // Second backup to same path refuses to overwrite.
+        let second = run_backup(BackupArgs {
+            output: dst,
+            source: Some(src),
+            json: false,
+        });
+        assert_eq!(second, EXIT_SOFTWARE);
+    }
+
+    #[tokio::test]
+    async fn auth_init_and_status_provision_0600_keypair_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("auth-cli.db");
+        let db: crate::store::DbConn = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(&db_path).unwrap(),
+        ));
+        let config = crate::config::Config {
+            bind_addr: "127.0.0.1:0".to_string(),
+            database_url: db_path.to_string_lossy().to_string(),
+            github_client_id: None,
+            github_client_secret: None,
+            github_redirect_uri: "http://127.0.0.1:3000/auth/github/callback".to_string(),
+            oauth_api_base_url: None,
+            oauth_dashboard_url: None,
+            admin_key: None,
+            admin_username: None,
+            static_tokens: None,
+            static_tokens_file: None,
+            local_registration_enabled: false,
+            public_elections_enabled: true,
+            max_public_elections: 1_000,
+            public_election_requests_per_minute: 600,
+            public_election_watch_streams_global: 100,
+            public_election_watch_streams_per_client: 8,
+            public_election_watch_max_seconds: 300,
+        };
+        let auth_service = crate::auth::AuthService::new(config.clone(), db.clone()).unwrap();
+        let lock_store = crate::store::LockStore::new(db.clone(), 0).unwrap();
+        let session_store = crate::sessions::SessionStore::new(db.clone()).unwrap();
+        let webhook_store = crate::webhooks::WebhookStore::new(db).unwrap();
+        let state = crate::app::AppState {
+            lock_handlers: crate::locks::LockHandlers::new(lock_store),
+            auth_service,
+            config,
+            metrics: crate::metrics::Metrics::new(),
+            public_election_rate_limiter: crate::rate_limit::PublicElectionRateLimiter::new(600),
+            public_election_watch_limiter: crate::rate_limit::PublicElectionWatchLimiter::new(
+                100, 8,
+            ),
+            session_store,
+            webhook_store,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
+        };
+        let router = Router::new()
+            .route("/auth/agent", post(crate::auth::provision_agent))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let cfg_dir = dir.path().join("cfg");
+        let exit_code = auth_init(AuthInitArgs {
+            server: Some(server),
+            client: Some("test-cli".to_string()),
+            config_dir: Some(cfg_dir.clone()),
+            allow_insecure_http: false,
+            json: true,
+            timeouts: TimeoutArgs {
+                connect_timeout: "5s".to_string(),
+                request_timeout: "5s".to_string(),
+                shutdown_timeout: "2s".to_string(),
+            },
+        })
+        .await;
+        assert_eq!(exit_code, EXIT_OK);
+
+        let key_path = cfg_dir.join("agent.key");
+        let cfg_path = cfg_dir.join("agent.json");
+        let tok_path = cfg_dir.join("token");
+        assert!(key_path.exists());
+        assert!(cfg_path.exists());
+        assert!(tok_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&key_path, &cfg_path, &tok_path] {
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "expected 0600 on {}", p.display());
+            }
+        }
+        let stored: StoredAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(stored.namespace.starts_with("agent-"));
+        assert!(stored.claim_url.is_some());
+        assert!(!stored.token.is_empty());
+
+        let status_code = auth_status(AuthStatusArgs {
+            config_dir: Some(cfg_dir),
+            json: true,
+        });
+        assert_eq!(status_code, EXIT_OK);
+
+        server_task.abort();
+        let _ = server_task.await;
     }
 
     #[test]

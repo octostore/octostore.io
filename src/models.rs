@@ -98,6 +98,8 @@ pub struct AcquireLockRequest {
     pub ephemeral: Option<bool>,
     pub lock_delay_seconds: Option<u32>,
     pub acl: Option<LockAcl>,
+    #[serde(default)]
+    pub max_holders: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +123,10 @@ pub enum AcquireLockResponse {
         expires_at: DateTime<Utc>,
         renew_after_ms: u64,
         metadata: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_holders: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_holders: Option<usize>,
     },
     #[serde(rename = "held")]
     Held {
@@ -128,6 +134,10 @@ pub enum AcquireLockResponse {
         expires_at: DateTime<Utc>,
         retry_after_ms: u64,
         metadata: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_holders: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_holders: Option<usize>,
     },
     #[serde(rename = "delayed")]
     Delayed {
@@ -146,6 +156,8 @@ pub struct ReleaseLockRequest {
 pub struct RenewLockRequest {
     pub lease_id: Uuid,
     pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub metadata: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +165,84 @@ pub struct RenewLockResponse {
     pub lease_id: Uuid,
     pub expires_at: DateTime<Utc>,
     pub renew_after_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandoffLockRequest {
+    pub lease_id: Uuid,
+    #[serde(default)]
+    pub to_user: Option<String>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub metadata: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HandoffLockResponse {
+    pub name: String,
+    pub lease_id: Uuid,
+    pub fencing_token: u64,
+    pub holder_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+    pub renew_after_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClaimAnyLockRequest {
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u32>,
+    #[serde(default)]
+    pub metadata: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    #[serde(default)]
+    pub ephemeral: Option<bool>,
+    #[serde(default)]
+    pub lock_delay_seconds: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status")]
+pub enum ClaimAnyLockResponse {
+    #[serde(rename = "claimed")]
+    Claimed {
+        name: String,
+        lease_id: Uuid,
+        fencing_token: u64,
+        expires_at: DateTime<Utc>,
+        renew_after_ms: u64,
+        metadata: Option<String>,
+    },
+    #[serde(rename = "all_held")]
+    AllHeld { checked: usize, retry_after_ms: u64 },
+}
+
+/// One active slot in a counting semaphore (`max_holders >= 2`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SemaphoreSlot {
+    pub name: String,
+    pub lease_id: Uuid,
+    pub holder_id: Uuid,
+    pub fencing_token: u64,
+    pub max_holders: u32,
+    pub expires_at: DateTime<Utc>,
+    pub acquired_at: DateTime<Utc>,
+    pub metadata: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    pub ephemeral: bool,
+}
+
+impl SemaphoreSlot {
+    pub fn is_expired(&self) -> bool {
+        Utc::now() > self.expires_at
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,6 +255,10 @@ pub struct LockStatusResponse {
     pub metadata: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acl: Option<LockAcl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_holders: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_holders: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,6 +290,53 @@ pub struct AuthTokenResponse {
     pub user_id: Uuid,
     pub github_username: String,
     pub namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentProvisionRequest {
+    pub public_key: String,
+    pub timestamp_unix: i64,
+    pub signature: String,
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentProvisionResponse {
+    pub agent_id: Uuid,
+    pub namespace: String,
+    pub token: String,
+    pub fingerprint: String,
+    pub claimed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<DateTime<Utc>>,
+    pub max_active_locks: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentClaimStatusResponse {
+    pub namespace: String,
+    pub fingerprint: String,
+    pub client_name: String,
+    pub claimed: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentClaimRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AgentClaimResponse {
+    pub agent_id: Uuid,
+    pub namespace: String,
+    pub fingerprint: String,
+    pub claimed_by: String,
+    pub claimed_at: DateTime<Utc>,
+    pub token: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -406,6 +547,15 @@ pub fn validate_metadata(metadata: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_max_holders(max_holders: u32) -> Result<()> {
+    if max_holders == 0 || max_holders > 1000 {
+        return Err(AppError::InvalidInput(
+            "max_holders must be between 1 and 1000".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +740,8 @@ mod tests {
             expires_at: Utc::now(),
             renew_after_ms: 15_000,
             metadata: Some("test".to_string()),
+            max_holders: None,
+            active_holders: None,
         };
         let json = serde_json::to_string(&acquired).unwrap();
         assert!(
@@ -602,6 +754,8 @@ mod tests {
             expires_at: Utc::now(),
             retry_after_ms: 30_000,
             metadata: None,
+            max_holders: None,
+            active_holders: None,
         };
         let json = serde_json::to_string(&held).unwrap();
         assert!(

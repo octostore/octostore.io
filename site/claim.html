@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-v/sQn5lQucNV0ce6EB/UlsNf7HuJcsBQiHZsgV/oDyQ='; connect-src https: http://localhost:* http://127.0.0.1:* http://[::1]:*; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>Claim Agent Namespace · OctoStore</title>
+    <style>
+        :root {
+            --bg-primary: #0a0a0b;
+            --bg-secondary: #111111;
+            --bg-tertiary: #1a1a1b;
+            --text-primary: #ffffff;
+            --text-secondary: #e5e5e5;
+            --text-muted: #a1a1aa;
+            --accent: #6366f1;
+            --accent-hover: #5b5ce8;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --error: #ef4444;
+            --border: rgba(255, 255, 255, 0.1);
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-secondary);
+            line-height: 1.6;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        a {
+            color: #a5b4fc;
+            text-decoration: none;
+        }
+
+        a:hover {
+            color: var(--text-primary);
+            text-decoration: underline;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 720px;
+            margin: 0 auto;
+            padding: 32px 24px;
+            flex: 1;
+        }
+
+        .top-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-bottom: 20px;
+            margin-bottom: 32px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .brand {
+            font-size: 1.25rem;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        .nav-links {
+            display: flex;
+            gap: 16px;
+            font-size: 0.9rem;
+        }
+
+        .card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 28px;
+        }
+
+        h1 {
+            font-size: 1.5rem;
+            color: var(--text-primary);
+            margin-bottom: 8px;
+        }
+
+        .subtitle {
+            color: var(--text-muted);
+            margin-bottom: 24px;
+        }
+
+        .meta-grid {
+            display: grid;
+            grid-template-columns: 160px 1fr;
+            gap: 10px 16px;
+            padding: 16px;
+            border-radius: 8px;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            margin-bottom: 24px;
+            font-size: 0.92rem;
+        }
+
+        .meta-label {
+            color: var(--text-muted);
+            font-weight: 600;
+        }
+
+        .meta-value {
+            color: var(--text-primary);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            word-break: break-all;
+        }
+
+        .status-box {
+            padding: 14px 16px;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            border: 1px solid var(--border);
+            background: var(--bg-tertiary);
+            font-size: 0.95rem;
+        }
+
+        .status-ok {
+            border-color: rgba(16, 185, 129, 0.45);
+            color: #6ee7b7;
+        }
+
+        .status-warn {
+            border-color: rgba(245, 158, 11, 0.45);
+            color: #fcd34d;
+        }
+
+        .status-error {
+            border-color: rgba(239, 68, 68, 0.45);
+            color: #fca5a5;
+        }
+
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+        }
+
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px 18px;
+            border-radius: 8px;
+            font: inherit;
+            font-weight: 600;
+            cursor: pointer;
+            border: 1px solid transparent;
+        }
+
+        .btn-primary {
+            background: var(--accent);
+            color: #ffffff;
+        }
+
+        .btn-primary:hover {
+            background: var(--accent-hover);
+        }
+
+        .btn-primary:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+
+        .btn-secondary {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+            border-color: var(--border);
+        }
+
+        .hidden {
+            display: none;
+        }
+
+        .note {
+            margin-top: 20px;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header class="top-bar">
+            <a class="brand" href="/">OctoStore</a>
+            <nav class="nav-links" aria-label="Primary">
+                <a href="/agents/">Agents</a>
+                <a href="/docs/">Docs</a>
+                <a href="/dashboard.html">Dashboard</a>
+            </nav>
+        </header>
+
+        <main class="card">
+            <h1>Claim Agent Namespace</h1>
+            <p class="subtitle">Bind an autonomously provisioned Ed25519 agent namespace to your OctoStore account and lift its unclaimed lock quota.</p>
+
+            <div id="claim-status" class="status-box" role="status" aria-live="polite">Loading claim details…</div>
+
+            <dl id="claim-details" class="meta-grid hidden">
+                <dt class="meta-label">Namespace</dt>
+                <dd id="detail-namespace" class="meta-value"></dd>
+                <dt class="meta-label">Key fingerprint</dt>
+                <dd id="detail-fingerprint" class="meta-value"></dd>
+                <dt class="meta-label">Client</dt>
+                <dd id="detail-client" class="meta-value"></dd>
+                <dt class="meta-label">Claim expires</dt>
+                <dd id="detail-expires" class="meta-value"></dd>
+                <dt class="meta-label">Status</dt>
+                <dd id="detail-claimed" class="meta-value"></dd>
+            </dl>
+
+            <div class="actions">
+                <button id="claim-button" class="btn btn-primary hidden" type="button">Claim Agent Namespace</button>
+                <a id="signin-link" class="btn btn-primary hidden" href="/dashboard.html">Sign in via Dashboard first</a>
+                <a class="btn btn-secondary" href="/dashboard.html">Open Dashboard</a>
+            </div>
+
+            <p class="note">Claim codes travel in the URL fragment and are scrubbed from browser history immediately on load. Claiming rotates the agent bearer credential and binds the namespace to your account.</p>
+        </main>
+    </div>
+
+    <script>
+        (function () {
+            const HOSTED_API_BASE = 'https://api.octostore.io';
+            const statusEl = document.getElementById('claim-status');
+            const detailsEl = document.getElementById('claim-details');
+            const nsEl = document.getElementById('detail-namespace');
+            const fpEl = document.getElementById('detail-fingerprint');
+            const clientEl = document.getElementById('detail-client');
+            const expiresEl = document.getElementById('detail-expires');
+            const claimedEl = document.getElementById('detail-claimed');
+            const claimBtn = document.getElementById('claim-button');
+            const signinLink = document.getElementById('signin-link');
+
+            function setStatus(message, tone) {
+                statusEl.textContent = message;
+                statusEl.className = tone ? 'status-box ' + tone : 'status-box';
+            }
+
+            function normalizeApiBase(raw) {
+                if (typeof raw !== 'string' || !raw.trim()) {
+                    return HOSTED_API_BASE;
+                }
+                try {
+                    const parsed = new URL(raw.trim());
+                    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+                    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+                        return HOSTED_API_BASE;
+                    }
+                    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+                        return HOSTED_API_BASE;
+                    }
+                    if (parsed.pathname && parsed.pathname !== '/') {
+                        return HOSTED_API_BASE;
+                    }
+                    return parsed.origin;
+                } catch (_err) {
+                    return HOSTED_API_BASE;
+                }
+            }
+
+            function readStoredAuth() {
+                try {
+                    const raw = localStorage.getItem('octostore_auth');
+                    if (!raw) return null;
+                    const parsed = JSON.parse(raw);
+                    if (!parsed || typeof parsed.token !== 'string' || !parsed.token.trim()) {
+                        return null;
+                    }
+                    return {
+                        token: parsed.token.trim(),
+                        username: parsed.github_username || parsed.username || 'signed-in user',
+                        apiBase: normalizeApiBase(parsed.api_base || HOSTED_API_BASE)
+                    };
+                } catch (_err) {
+                    return null;
+                }
+            }
+
+            const rawHash = window.location.hash ? window.location.hash.slice(1) : '';
+            const hashParams = new URLSearchParams(rawHash);
+            const claimCode = (hashParams.get('code') || '').trim();
+            const requestedApi = hashParams.get('issuer') || '';
+
+            if (window.location.hash || window.location.search) {
+                history.replaceState(null, '', window.location.pathname);
+            }
+
+            const storedAuth = readStoredAuth();
+            const apiBase = storedAuth ? storedAuth.apiBase : normalizeApiBase(requestedApi || HOSTED_API_BASE);
+
+            if (!claimCode) {
+                setStatus('No claim code was provided. Open the claim URL printed by `octostore auth init`.', 'status-warn');
+                return;
+            }
+
+            async function loadPreview() {
+                try {
+                    const resp = await fetch(apiBase + '/auth/agent/claim/' + encodeURIComponent(claimCode), {
+                        method: 'GET',
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    if (!resp.ok) {
+                        setStatus('This claim code is invalid or has expired (' + resp.status + '). Run `octostore auth init` again to generate a fresh claim link.', 'status-error');
+                        return;
+                    }
+                    const info = await resp.json();
+                    nsEl.textContent = String(info.namespace || '');
+                    fpEl.textContent = String(info.fingerprint || '');
+                    clientEl.textContent = String(info.client_name || 'agent');
+                    expiresEl.textContent = String(info.expires_at || '');
+                    claimedEl.textContent = info.claimed ? 'Already claimed' : 'Unclaimed (5 active lock limit)';
+                    detailsEl.classList.remove('hidden');
+
+                    if (info.claimed) {
+                        setStatus('This agent namespace has already been claimed.', 'status-ok');
+                        return;
+                    }
+                    if (!storedAuth) {
+                        setStatus('Sign in to your OctoStore dashboard first, then reopen this claim link to claim this agent namespace.', 'status-warn');
+                        signinLink.classList.remove('hidden');
+                        return;
+                    }
+                    setStatus('Signed in as ' + storedAuth.username + '. Review the namespace details and click Claim to bind this agent to your account.', '');
+                    claimBtn.classList.remove('hidden');
+                } catch (_err) {
+                    setStatus('Could not reach ' + apiBase + ' to verify this claim code.', 'status-error');
+                }
+            }
+
+            claimBtn.addEventListener('click', async function () {
+                if (!storedAuth) return;
+                claimBtn.disabled = true;
+                setStatus('Claiming agent namespace…', '');
+                try {
+                    const resp = await fetch(apiBase + '/auth/agent/claim', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + storedAuth.token
+                        },
+                        body: JSON.stringify({ code: claimCode })
+                    });
+                    const body = await resp.json().catch(function () { return {}; });
+                    if (!resp.ok) {
+                        claimBtn.disabled = false;
+                        setStatus('Claim failed (' + resp.status + '): ' + (body.details || 'unexpected error'), 'status-error');
+                        return;
+                    }
+                    claimedEl.textContent = 'Claimed by ' + String(body.claimed_by || storedAuth.username);
+                    claimBtn.classList.add('hidden');
+                    setStatus('Agent namespace ' + String(body.namespace || '') + ' claimed successfully. Re-run `octostore auth init` on the agent host if you need to refresh its local token.', 'status-ok');
+                } catch (_err) {
+                    claimBtn.disabled = false;
+                    setStatus('Network error while claiming agent namespace.', 'status-error');
+                }
+            });
+
+            loadPreview();
+        })();
+    </script>
+</body>
+</html>

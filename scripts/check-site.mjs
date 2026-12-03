@@ -244,7 +244,7 @@ const twoAgentSmoke = fs.readFileSync(path.join(repositoryRoot, "scripts", "smok
 const pinnedSkillCommand = "./node_modules/.bin/skills add";
 
 const immutableSkillArtifact =
-  "https://github.com/octostore/octostore.io/releases/download/v0.14.5/octostore-agent-skill.md";
+  "https://github.com/octostore/octostore.io/releases/download/v0.15.0/octostore-agent-skill.md";
 
 const supervisedDemoInvocation = [
   "OCTOSTORE_ATLAS_WORKER=./run-agent-atlas \\",
@@ -302,8 +302,8 @@ for (const required of [
   'agent-atlas.jsonl" 2>"$DEMO_DIR/agent-atlas.err" &',
   'agent-comet.jsonl" 2>"$DEMO_DIR/agent-comet.err" &',
   "--acquire-timeout 60 --json",
-  '\"event\":\"waiting\"',
-  '\"event\":\"leader\"',
+  '"event":"waiting"',
+  '"event":"leader"',
   'kill -TERM "$LEADER_PID"',
   "took over after cancellation",
   "waiting, takeover, and cancellation",
@@ -509,7 +509,7 @@ for (const [label, markup] of [
 }
 
 if (!homepage.includes(immutableSkillArtifact)) {
-  errors.push("index.html: primary agent-skill path must use the immutable v0.14.5 release artifact");
+  errors.push("index.html: primary agent-skill path must use the immutable v0.15.0 release artifact");
 }
 
 if (/href=["']\/agents\/SKILL\.md["']/.test(homepage)) {
@@ -518,7 +518,7 @@ if (/href=["']\/agents\/SKILL\.md["']/.test(homepage)) {
 
 for (const required of [
   immutableSkillArtifact,
-  "immutable v0.14.5 release artifact",
+  "immutable v0.15.0 release artifact",
   "The hosted [current skill](https://octostore.io/agents/SKILL.md) follows the site and may change between releases.",
 ]) {
   if (!readme.includes(required) && !homepage.includes(required)) {
@@ -648,7 +648,7 @@ const credentialBearingSurfaces = new Map(
   }),
 );
 
-for (const required of ["dashboard.html", "admin.html"]) {
+for (const required of ["dashboard.html", "admin.html", "claim.html"]) {
   if (!credentialBearingSurfaces.has(required)) {
     errors.push(`${required}: expected credential-bearing surface was not discovered by the site contract`);
   }
@@ -813,6 +813,33 @@ for (const consoleCall of dashboard.matchAll(/console\.[a-z]+\(([\s\S]*?)\);/gi)
   if (interpolatedCredential || credentialName.test(expressionText)) {
     errors.push("dashboard.html: credential-shaped values must never be written to the console");
     break;
+  }
+}
+
+const llmsTxtPath = path.join(siteRoot, "llms.txt");
+
+if (!fs.existsSync(llmsTxtPath) || fs.readFileSync(llmsTxtPath, "utf8").trim().length === 0) {
+  errors.push("llms.txt: agent discovery index must exist and be non-empty");
+}
+
+const agentSkillsIndexPath = path.join(siteRoot, ".well-known", "agent-skills", "index.json");
+
+if (!fs.existsSync(agentSkillsIndexPath)) {
+  errors.push(".well-known/agent-skills/index.json: missing agent-skills discovery index");
+} else {
+  const indexDocument = JSON.parse(fs.readFileSync(agentSkillsIndexPath, "utf8"));
+
+  const hostedSkillDigest = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(path.join(siteRoot, "agents", "SKILL.md")))
+    .digest("hex");
+
+  const octostoreEntry = Array.isArray(indexDocument.skills)
+    ? indexDocument.skills.find((entry) => entry?.name === "octostore")
+    : null;
+
+  if (!octostoreEntry || octostoreEntry.digest !== `sha256:${hostedSkillDigest}`) {
+    errors.push(".well-known/agent-skills/index.json: octostore skill digest does not match site/agents/SKILL.md");
   }
 }
 

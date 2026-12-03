@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "octostore"
-version = "0.14.5"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1261,6 +1261,7 @@ dependencies = [
  "rand 0.8.5",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

@@ -2,7 +2,7 @@
   "name": "octostore-site-contracts",
   "private": true,
   "scripts": {
-    "lint:html": "html-validate site/index.html site/agents/index.html site/docs/index.html site/leader-election/index.html site/coordination/index.html site/dashboard.html site/status.html && html-validate --rule=no-inline-style:off site/admin.html",
+    "lint:html": "html-validate site/index.html site/agents/index.html site/docs/index.html site/leader-election/index.html site/coordination/index.html site/dashboard.html site/claim.html site/status.html && html-validate --rule=no-inline-style:off site/admin.html",
     "lint:openapi": "redocly lint openapi.yaml",
     "serve:site": "node scripts/serve-site.mjs",
     "test:site:static": "node scripts/check-site.mjs && node scripts/check-site-behavior.mjs",

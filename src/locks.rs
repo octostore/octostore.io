@@ -1,17 +1,24 @@
 use crate::{
     error::{AppError, Result},
     models::{
-        validate_lock_name, validate_metadata, validate_ttl, AcquireLockRequest,
-        AcquireLockResponse, ListLocksResponse, LockAcl, LockEventType, LockStatusResponse,
-        LockWatchEvent, ReleaseLockRequest, RenewLockRequest, RenewLockResponse,
-        UpdateLockAclRequest, UpdateLockAclResponse, UserLockInfo, UserLocksResponse,
+        validate_lock_name, validate_max_holders, validate_metadata, validate_ttl,
+        AcquireLockRequest, AcquireLockResponse, ClaimAnyLockRequest, ClaimAnyLockResponse,
+        HandoffLockRequest, HandoffLockResponse, ListLocksResponse, LockAcl, LockEventType,
+        LockStatusResponse, LockWatchEvent, ReleaseLockRequest, RenewLockRequest,
+        RenewLockResponse, UpdateLockAclRequest, UpdateLockAclResponse, UserLockInfo,
+        UserLocksResponse,
     },
-    store::{AcquireLockOptions, AcquireLockOutcome, LockStore},
+    store::{
+        AcquireLockOptions, AcquireLockOutcome, ClaimAnyOutcome, LockStore, SemaphoreAcquireOutcome,
+    },
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::sse::{Event, KeepAlive, Sse},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
 use futures::stream::{self, Stream, StreamExt};
@@ -134,21 +141,34 @@ pub(crate) fn public_holder_id(internal_holder_id: Uuid) -> Uuid {
     public_id
 }
 
-fn holder_for_mutation(state: &crate::AppState, user_id: Uuid, name: &str) -> (Uuid, Option<Uuid>) {
-    let Some(lock) = state.lock_handlers.store.get_lock(name) else {
-        return (user_id, None);
-    };
-    if lock.holder_id == user_id {
+fn holder_for_mutation(
+    state: &crate::AppState,
+    user_id: Uuid,
+    name: &str,
+    lease_id: Uuid,
+) -> (Uuid, Option<Uuid>) {
+    if let Some(lock) = state.lock_handlers.store.get_lock(name) {
+        if lock.holder_id == user_id {
+            return (user_id, None);
+        }
+        if let Some(session_id) = lock.session_id {
+            if lock.ephemeral && lock.holder_id == session_id {
+                return (session_id, Some(session_id));
+            }
+        }
         return (user_id, None);
     }
-    let Some(session_id) = lock.session_id else {
-        return (user_id, None);
-    };
-    if lock.ephemeral && lock.holder_id == session_id {
-        (session_id, Some(session_id))
-    } else {
-        (user_id, None)
+    if let Some(slot) = state.lock_handlers.store.get_semaphore_slot(name, lease_id) {
+        if slot.holder_id == user_id {
+            return (user_id, None);
+        }
+        if let Some(session_id) = slot.session_id {
+            if slot.ephemeral && slot.holder_id == session_id {
+                return (session_id, Some(session_id));
+            }
+        }
     }
+    (user_id, None)
 }
 
 fn user_owns_lock_instance(
@@ -296,14 +316,21 @@ pub async fn acquire_lock(
     let ttl_seconds = req.ttl_seconds.unwrap_or(60);
     validate_ttl(ttl_seconds)?;
 
-    // Validate metadata
+    // Validate metadata and semaphore concurrency cap
     validate_metadata(&req.metadata)?;
+    let max_holders = req.max_holders.unwrap_or(1);
+    validate_max_holders(max_holders)?;
 
     let ephemeral = req.ephemeral.unwrap_or(false);
     let lock_delay_seconds = req.lock_delay_seconds.unwrap_or(0);
     if lock_delay_seconds > 30 {
         return Err(AppError::InvalidInput(
             "lock_delay_seconds must be between 0 and 30".to_string(),
+        ));
+    }
+    if max_holders > 1 && lock_delay_seconds > 0 {
+        return Err(AppError::InvalidInput(
+            "lock_delay_seconds is not supported when max_holders > 1".to_string(),
         ));
     }
 
@@ -315,6 +342,7 @@ pub async fn acquire_lock(
     }
 
     let holder_id = holder_id_for_request(user_id, req.session_id, ephemeral);
+    let max_active = state.auth_service.get_user_max_active_locks(user_id, 100);
 
     let requested_acl = if let Some(acl) = req.acl.clone() {
         validate_acl(&acl)?;
@@ -344,6 +372,85 @@ pub async fn acquire_lock(
         }
     }
 
+    if max_holders > 1 {
+        let store = state.lock_handlers.store.clone();
+        let session_store = state.session_store.clone();
+        let options = AcquireLockOptions::new(ttl_seconds)
+            .with_metadata(req.metadata.clone())
+            .with_session_id(req.session_id)
+            .ephemeral(ephemeral);
+        let req_session_id = req.session_id;
+        let name_clone = name.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let run = || {
+                let s_store = session_store.clone();
+                store.acquire_semaphore_with_principal_limit(
+                    name_clone.clone(),
+                    holder_id,
+                    max_holders,
+                    options.clone(),
+                    max_active,
+                    move |lock| {
+                        lock.holder_id == user_id
+                            || lock.session_id.is_some_and(|sid| {
+                                s_store
+                                    .get_session(sid)
+                                    .is_some_and(|s| s.user_id == user_id && !s.is_expired())
+                            })
+                    },
+                )
+            };
+            match req_session_id {
+                Some(sid) => session_store.with_active_session(sid, user_id, |_| run()),
+                None => run(),
+            }
+        })
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
+
+        return match outcome {
+            SemaphoreAcquireOutcome::Acquired {
+                slot,
+                active_holders,
+            } => {
+                state.metrics.record_lock_operation("acquire");
+                info!(
+                    "Semaphore slot acquired: {} ({}/{}) by user {}",
+                    name, active_holders, max_holders, user_id
+                );
+                Ok((
+                    StatusCode::OK,
+                    Json(AcquireLockResponse::Acquired {
+                        lease_id: slot.lease_id,
+                        fencing_token: slot.fencing_token,
+                        expires_at: slot.expires_at,
+                        renew_after_ms: renew_after_ms(slot.expires_at),
+                        metadata: slot.metadata,
+                        max_holders: Some(max_holders),
+                        active_holders: Some(active_holders),
+                    }),
+                ))
+            }
+            SemaphoreAcquireOutcome::Full {
+                holder_id: held_by,
+                expires_at,
+                metadata,
+                max_holders,
+                active_holders,
+            } => Ok((
+                StatusCode::OK,
+                Json(AcquireLockResponse::Held {
+                    holder_id: public_holder_id(held_by),
+                    expires_at,
+                    retry_after_ms: retry_after_ms(expires_at),
+                    metadata,
+                    max_holders: Some(max_holders),
+                    active_holders: Some(active_holders),
+                }),
+            )),
+        };
+    }
+
     // Check if lock is in cooling period (lock delay / grace period)
     if let Some((available_at, delay)) = state.lock_handlers.store.check_cooling(&name)? {
         return Ok((
@@ -356,39 +463,41 @@ pub async fn acquire_lock(
         ));
     }
 
-    let acquire = || {
-        state
-            .lock_handlers
-            .store
-            .acquire_lock_outcome_with_principal_limit(
-                name.clone(),
+    let store = state.lock_handlers.store.clone();
+    let session_store = state.session_store.clone();
+    let options = AcquireLockOptions::new(ttl_seconds)
+        .with_metadata(req.metadata.clone())
+        .with_session_id(req.session_id)
+        .ephemeral(ephemeral)
+        .with_lock_delay_seconds(lock_delay_seconds)
+        .with_acl_context(existing_acl.clone(), requested_acl.clone());
+    let req_session_id = req.session_id;
+    let name_for_store = name.clone();
+    let acquisition = tokio::task::spawn_blocking(move || {
+        let run = || {
+            let s_store = session_store.clone();
+            store.acquire_lock_outcome_with_principal_limit(
+                name_for_store.clone(),
                 holder_id,
-                AcquireLockOptions::new(ttl_seconds)
-                    .with_metadata(req.metadata.clone())
-                    .with_session_id(req.session_id)
-                    .ephemeral(ephemeral)
-                    .with_lock_delay_seconds(lock_delay_seconds)
-                    .with_acl_context(existing_acl.clone(), requested_acl.clone()),
-                100,
-                |lock| {
+                options.clone(),
+                max_active,
+                move |lock| {
                     lock.holder_id == user_id
                         || lock.session_id.is_some_and(|session_id| {
-                            state
-                                .session_store
-                                .get_session(session_id)
-                                .is_some_and(|session| {
-                                    session.user_id == user_id && !session.is_expired()
-                                })
+                            s_store.get_session(session_id).is_some_and(|session| {
+                                session.user_id == user_id && !session.is_expired()
+                            })
                         })
                 },
             )
-    };
-    let acquisition = match req.session_id {
-        Some(session_id) => state
-            .session_store
-            .with_active_session(session_id, user_id, |_| acquire()),
-        None => acquire(),
-    };
+        };
+        match req_session_id {
+            Some(session_id) => session_store.with_active_session(session_id, user_id, |_| run()),
+            None => run(),
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
     match acquisition {
         Ok(AcquireLockOutcome::Acquired(lock)) => {
@@ -402,6 +511,8 @@ pub async fn acquire_lock(
                     expires_at: lock.expires_at,
                     renew_after_ms: renew_after_ms(lock.expires_at),
                     metadata: lock.metadata,
+                    max_holders: None,
+                    active_holders: None,
                 }),
             ))
         }
@@ -412,6 +523,8 @@ pub async fn acquire_lock(
                 expires_at: lock.expires_at,
                 retry_after_ms: retry_after_ms(lock.expires_at),
                 metadata: lock.metadata,
+                max_holders: None,
+                active_holders: None,
             }),
         )),
         Ok(AcquireLockOutcome::Delayed {
@@ -439,19 +552,19 @@ pub async fn release_lock(
 
     validate_lock_name(&name)?;
     ensure_namespace_access(&state, user_id, &name)?;
-    let (holder_id, session_id) = holder_for_mutation(&state, user_id, &name);
-    let release = || {
-        state
-            .lock_handlers
-            .store
-            .release_lock(&name, req.lease_id, holder_id)
-    };
-    match session_id {
-        Some(session_id) => state
-            .session_store
-            .with_active_session(session_id, user_id, |_| release())?,
-        None => release()?,
-    }
+    let (holder_id, session_id) = holder_for_mutation(&state, user_id, &name, req.lease_id);
+    let store = state.lock_handlers.store.clone();
+    let session_store = state.session_store.clone();
+    let name_for_store = name.clone();
+    let lease_id = req.lease_id;
+    tokio::task::spawn_blocking(move || match session_id {
+        Some(sid) => session_store.with_active_session(sid, user_id, |_| {
+            store.release_lock(&name_for_store, lease_id, holder_id)
+        }),
+        None => store.release_lock(&name_for_store, lease_id, holder_id),
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
 
     // Increment release counter
     state.metrics.record_lock_operation("release");
@@ -469,30 +582,247 @@ pub async fn renew_lock(
 
     validate_lock_name(&name)?;
     ensure_namespace_access(&state, user_id, &name)?;
-    let (holder_id, session_id) = holder_for_mutation(&state, user_id, &name);
+    let (holder_id, session_id) = holder_for_mutation(&state, user_id, &name, req.lease_id);
 
     let ttl_seconds = req.ttl_seconds.unwrap_or(60);
     validate_ttl(ttl_seconds)?;
+    validate_metadata(&req.metadata)?;
 
-    let renew = || {
-        state
-            .lock_handlers
-            .store
-            .renew_lock(&name, req.lease_id, holder_id, ttl_seconds)
-    };
-    let renewed_lock = match session_id {
-        Some(session_id) => state
-            .session_store
-            .with_active_session(session_id, user_id, |_| renew())?,
-        None => renew()?,
-    };
+    let store = state.lock_handlers.store.clone();
+    let session_store = state.session_store.clone();
+    let name_for_store = name.clone();
+    let lease_id = req.lease_id;
+    let metadata = req.metadata.clone();
+    let renewed_lock = tokio::task::spawn_blocking(move || match session_id {
+        Some(sid) => session_store.with_active_session(sid, user_id, |_| {
+            store.renew_lock_with_metadata(
+                &name_for_store,
+                lease_id,
+                holder_id,
+                ttl_seconds,
+                metadata.clone(),
+            )
+        }),
+        None => store.renew_lock_with_metadata(
+            &name_for_store,
+            lease_id,
+            holder_id,
+            ttl_seconds,
+            metadata,
+        ),
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
 
     info!("Lock renewed: {} by user {}", name, user_id);
     Ok(Json(RenewLockResponse {
         lease_id: req.lease_id,
         expires_at: renewed_lock.expires_at,
         renew_after_ms: renew_after_ms(renewed_lock.expires_at),
+        metadata: renewed_lock.metadata,
     }))
+}
+
+/// `POST /locks/:name/handoff` — Atomically transfer an active lease to a target
+/// holder (or fresh lease_id for the next worker in the same namespace) with an
+/// incremented fencing token, immediately invalidating the caller's lease_id.
+pub async fn handoff_lock(
+    Path(name): Path<String>,
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Json(req): Json<HandoffLockRequest>,
+) -> Result<Json<HandoffLockResponse>> {
+    let user_id = state.auth_service.authenticate(&headers)?;
+
+    validate_lock_name(&name)?;
+    ensure_namespace_access(&state, user_id, &name)?;
+    if let Some(ttl) = req.ttl_seconds {
+        validate_ttl(ttl)?;
+    }
+    validate_metadata(&req.metadata)?;
+
+    let target_holder_id = match req.to_user.as_deref() {
+        Some(target) => {
+            let resolved = state
+                .auth_service
+                .resolve_user_identifier(target)?
+                .ok_or_else(|| AppError::NotFound(format!("user '{target}'")))?;
+            ensure_namespace_access(&state, resolved, &name)?;
+            resolved
+        }
+        None => user_id,
+    };
+
+    let (caller_holder_id, session_id) = holder_for_mutation(&state, user_id, &name, req.lease_id);
+    let store = state.lock_handlers.store.clone();
+    let session_store = state.session_store.clone();
+    let name_for_store = name.clone();
+    let lease_id = req.lease_id;
+    let ttl_seconds = req.ttl_seconds;
+    let metadata = req.metadata.clone();
+    let updated = tokio::task::spawn_blocking(move || match session_id {
+        Some(sid) => session_store.with_active_session(sid, user_id, |_| {
+            store.handoff_lock(
+                &name_for_store,
+                lease_id,
+                caller_holder_id,
+                target_holder_id,
+                ttl_seconds,
+                metadata.clone(),
+            )
+        }),
+        None => store.handoff_lock(
+            &name_for_store,
+            lease_id,
+            caller_holder_id,
+            target_holder_id,
+            ttl_seconds,
+            metadata,
+        ),
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
+
+    state.metrics.record_lock_operation("acquire");
+    info!("Lock handed off: {} by user {}", name, user_id);
+    Ok(Json(HandoffLockResponse {
+        name,
+        lease_id: updated.lease_id,
+        fencing_token: updated.fencing_token,
+        holder_id: public_holder_id(updated.holder_id),
+        expires_at: updated.expires_at,
+        renew_after_ms: renew_after_ms(updated.expires_at),
+        metadata: updated.metadata,
+    }))
+}
+
+/// `POST /locks/claim-any` — Atomically scan 1..=64 candidate lock names in
+/// order and acquire the first free/expired lock in a single transaction.
+pub async fn claim_any_lock(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClaimAnyLockRequest>,
+) -> Result<Response> {
+    let user_id = state.auth_service.authenticate(&headers)?;
+    let is_admin = user_id == Uuid::nil();
+    let caller_token = bearer_token(&headers);
+    let caller_username = state.auth_service.get_user_by_id(&user_id.to_string())?;
+
+    if req.names.is_empty() || req.names.len() > 64 {
+        return Err(AppError::InvalidInput(
+            "names must contain between 1 and 64 lock names".to_string(),
+        ));
+    }
+
+    let ttl_seconds = req.ttl_seconds.unwrap_or(60);
+    validate_ttl(ttl_seconds)?;
+    validate_metadata(&req.metadata)?;
+
+    let ephemeral = req.ephemeral.unwrap_or(false);
+    let lock_delay_seconds = req.lock_delay_seconds.unwrap_or(0);
+    if lock_delay_seconds > 30 {
+        return Err(AppError::InvalidInput(
+            "lock_delay_seconds must be between 0 and 30".to_string(),
+        ));
+    }
+    if ephemeral && req.session_id.is_none() {
+        return Err(AppError::InvalidInput(
+            "ephemeral locks require a session_id".to_string(),
+        ));
+    }
+
+    for candidate in &req.names {
+        validate_lock_name(candidate)?;
+        ensure_namespace_access(&state, user_id, candidate)?;
+        if !is_admin {
+            if let Some(acl) = state.lock_handlers.store.get_lock_acl(candidate)? {
+                if !caller_in_acl(&acl, caller_username.as_deref(), caller_token.as_deref()) {
+                    return Err(AppError::Forbidden(format!(
+                        "caller is not allowed to acquire lock '{candidate}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    let holder_id = holder_id_for_request(user_id, req.session_id, ephemeral);
+    let max_active = state.auth_service.get_user_max_active_locks(user_id, 100);
+    let store = state.lock_handlers.store.clone();
+    let session_store = state.session_store.clone();
+    let options = AcquireLockOptions::new(ttl_seconds)
+        .with_metadata(req.metadata.clone())
+        .with_session_id(req.session_id)
+        .ephemeral(ephemeral)
+        .with_lock_delay_seconds(lock_delay_seconds);
+    let names = req.names.clone();
+    let req_session_id = req.session_id;
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let run = || {
+            let s_store = session_store.clone();
+            store.claim_any_lock_with_principal_limit(
+                &names,
+                holder_id,
+                options.clone(),
+                max_active,
+                move |lock| {
+                    lock.holder_id == user_id
+                        || lock.session_id.is_some_and(|sid| {
+                            s_store
+                                .get_session(sid)
+                                .is_some_and(|s| s.user_id == user_id && !s.is_expired())
+                        })
+                },
+            )
+        };
+        match req_session_id {
+            Some(sid) => session_store.with_active_session(sid, user_id, |_| run()),
+            None => run(),
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
+
+    match outcome {
+        ClaimAnyOutcome::Claimed(lock) => {
+            state.metrics.record_lock_operation("acquire");
+            info!("Claim-any acquired lock: {} by user {}", lock.name, user_id);
+            Ok((
+                StatusCode::OK,
+                Json(ClaimAnyLockResponse::Claimed {
+                    name: lock.name,
+                    lease_id: lock.lease_id,
+                    fencing_token: lock.fencing_token,
+                    expires_at: lock.expires_at,
+                    renew_after_ms: renew_after_ms(lock.expires_at),
+                    metadata: lock.metadata,
+                }),
+            )
+                .into_response())
+        }
+        ClaimAnyOutcome::AllHeld {
+            checked,
+            earliest_available_at,
+        } => {
+            let retry_ms = earliest_available_at
+                .map(retry_after_ms)
+                .unwrap_or(1_000)
+                .max(100);
+            let retry_secs = retry_ms.div_ceil(1_000).max(1);
+            let mut resp = (
+                StatusCode::CONFLICT,
+                Json(ClaimAnyLockResponse::AllHeld {
+                    checked,
+                    retry_after_ms: retry_ms,
+                }),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            Ok(resp)
+        }
+    }
 }
 
 pub async fn get_lock_status(
@@ -518,6 +848,8 @@ pub async fn get_lock_status(
                 expires_at: None,
                 metadata: None, // Expired lock, no metadata
                 acl: acl.as_ref().map(redact_acl),
+                max_holders: None,
+                active_holders: None,
             }))
         } else {
             Ok(Json(LockStatusResponse {
@@ -528,8 +860,24 @@ pub async fn get_lock_status(
                 expires_at: Some(lock.expires_at),
                 metadata: lock.metadata.clone(),
                 acl: acl.as_ref().map(redact_acl),
+                max_holders: None,
+                active_holders: None,
             }))
         }
+    } else if let Some((max_holders, active_holders, summary)) =
+        state.lock_handlers.store.get_semaphore_status(&name)
+    {
+        Ok(Json(LockStatusResponse {
+            name: name.clone(),
+            status: "held".to_string(),
+            holder_id: Some(public_holder_id(summary.holder_id)),
+            fencing_token: summary.fencing_token,
+            expires_at: Some(summary.expires_at),
+            metadata: summary.metadata,
+            acl: acl.as_ref().map(redact_acl),
+            max_holders: Some(max_holders),
+            active_holders: Some(active_holders),
+        }))
     } else {
         // Lock doesn't exist, it's free
         // We need to determine what fencing token would be used next
@@ -542,6 +890,8 @@ pub async fn get_lock_status(
             expires_at: None,
             metadata: None,
             acl: acl.as_ref().map(redact_acl),
+            max_holders: None,
+            active_holders: None,
         }))
     }
 }
@@ -561,7 +911,11 @@ pub async fn update_lock_acl(
     let acl = normalize_acl(&req.acl);
 
     if is_admin {
-        state.lock_handlers.store.set_lock_acl(&name, &acl)?;
+        state
+            .lock_handlers
+            .store
+            .set_lock_acl_async(name.clone(), acl.clone())
+            .await?;
     } else {
         let expected = state
             .lock_handlers
@@ -579,19 +933,23 @@ pub async fn update_lock_acl(
             state
                 .lock_handlers
                 .store
-                .set_lock_acl_for_instance(&name, &expected, &acl)?;
+                .set_lock_acl_for_instance_async(name.clone(), expected, acl.clone())
+                .await?;
         } else {
             let session_id = expected.session_id.ok_or_else(|| {
                 AppError::Forbidden("only current lock holder or admin can update ACL".to_string())
             })?;
-            state
-                .session_store
-                .with_active_session(session_id, user_id, |_| {
-                    state
-                        .lock_handlers
-                        .store
-                        .set_lock_acl_for_instance(&name, &expected, &acl)
-                })?;
+            let store = state.lock_handlers.store.clone();
+            let session_store = state.session_store.clone();
+            let name_for_store = name.clone();
+            let acl_for_store = acl.clone();
+            tokio::task::spawn_blocking(move || {
+                session_store.with_active_session(session_id, user_id, |_| {
+                    store.set_lock_acl_for_instance(&name_for_store, &expected, &acl_for_store)
+                })
+            })
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))??;
         }
     }
     Ok(Json(UpdateLockAclResponse {
@@ -655,7 +1013,15 @@ pub async fn watch_lock(
 
     // A lagged or unserializable signal closes the stream. Clients reconcile
     // through GET before reconnecting, so silently skipping would be unsafe.
-    let stream = stream::once(async move { Ok(initial) }).chain(sanitized_lock_watch_stream(rx));
+    // Shutdown cancellation drains active SSE connections cleanly on SIGTERM.
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    let stream = stream::once(async move { Ok(initial) })
+        .chain(sanitized_lock_watch_stream(rx))
+        .take_until(async move {
+            if shutdown_rx.wait_for(|&stopped| stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -685,6 +1051,8 @@ pub async fn list_locks(
             expires_at: Some(lock.expires_at),
             metadata: lock.metadata,
             acl: None,
+            max_holders: None,
+            active_holders: None,
         })
         .collect();
     let total = lock_responses.len();
@@ -825,11 +1193,6 @@ oauth_dashboard_url: None,
         auth_service.seed_static_tokens().unwrap();
         let test_user_id = {
             let conn = auth_service.db.lock().unwrap();
-            conn.execute(
-                "UPDATE users SET namespace = 'team-a' WHERE token = 'testtoken'",
-                [],
-            )
-            .unwrap();
             let user_id: String = conn
                 .query_row(
                     "SELECT id FROM users WHERE token = 'testtoken'",
@@ -839,6 +1202,9 @@ oauth_dashboard_url: None,
                 .unwrap();
             Uuid::parse_str(&user_id).unwrap()
         };
+        auth_service
+            .set_user_namespace(test_user_id, Some("team-a".to_string()))
+            .unwrap();
         let lock_store = LockStore::new(db.clone(), 0).unwrap();
         let lock_handlers = LockHandlers::new(lock_store.clone());
         let session_store = crate::sessions::SessionStore::new(db.clone()).unwrap();
@@ -855,6 +1221,7 @@ oauth_dashboard_url: None,
             ),
             session_store,
             webhook_store,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let router = axum::Router::new()
@@ -871,8 +1238,10 @@ oauth_dashboard_url: None,
                 axum::routing::get(crate::sessions::get_session_status)
                     .delete(crate::sessions::terminate_session),
             )
+            .route("/locks/claim-any", axum::routing::post(claim_any_lock))
             .route("/locks/:name/acquire", axum::routing::post(acquire_lock))
             .route("/locks/:name/acl", axum::routing::put(update_lock_acl))
+            .route("/locks/:name/handoff", axum::routing::post(handoff_lock))
             .route("/locks/:name/release", axum::routing::post(release_lock))
             .route("/locks/:name/renew", axum::routing::post(renew_lock))
             .route("/locks/:name/watch", axum::routing::get(watch_lock))
@@ -2434,5 +2803,519 @@ oauth_dashboard_url: None,
             .await
             .unwrap();
         assert_eq!(election_acl.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn renew_lock_updates_metadata_and_preserves_when_omitted() {
+        let (app, _tmp, _store, _uid) = test_app_with_store().await;
+        let acq = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.meta-renew/acquire")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"ttl_seconds": 60, "metadata": "phase=1"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acq.status(), StatusCode::OK);
+        let acq_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(acq.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let lease_id = acq_body["lease_id"].as_str().unwrap();
+
+        // Renew without metadata preserves phase=1.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.meta-renew/renew")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": lease_id, "ttl_seconds": 60}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r1_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1_body["metadata"], "phase=1");
+
+        // Renew with metadata updates it atomically.
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.meta-renew/renew")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": lease_id, "ttl_seconds": 60, "metadata": "phase=2"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r2_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2_body["metadata"], "phase=2");
+    }
+
+    #[tokio::test]
+    async fn handoff_lock_rotates_lease_increments_term_and_enforces_namespace() {
+        let (app, _tmp, _store, _uid) = test_app_with_store().await;
+        let acq = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.handoff-job/acquire")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"ttl_seconds": 60, "metadata": "planner"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let acq_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(acq.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let old_lease = acq_body["lease_id"].as_str().unwrap();
+        let old_term = acq_body["fencing_token"].as_u64().unwrap();
+
+        // Same-namespace handoff rotates lease_id, bumps fencing_token, updates metadata.
+        let handoff = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.handoff-job/handoff")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": old_lease, "ttl_seconds": 90, "metadata": "worker"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::OK);
+        let ho_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(handoff.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let new_lease = ho_body["lease_id"].as_str().unwrap();
+        let new_term = ho_body["fencing_token"].as_u64().unwrap();
+        assert_ne!(new_lease, old_lease);
+        assert!(new_term > old_term);
+        assert_eq!(ho_body["metadata"], "worker");
+
+        // Old lease_id is immediately rejected.
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.handoff-job/renew")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": old_lease, "ttl_seconds": 60}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+
+        // Cross-user handoff to user2 (unscoped) succeeds and user2 can release it.
+        let cross = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.handoff-job/handoff")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": new_lease, "to_user": "user2"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::OK);
+        let cross_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cross.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let user2_lease = cross_body["lease_id"].as_str().unwrap();
+
+        let rel = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.handoff-job/release")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"lease_id": user2_lease}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn claim_any_claims_first_free_returns_all_held_and_enforces_limits() {
+        let (app, _tmp, _store, _uid) = test_app_with_store().await;
+
+        // Empty list rejected 400.
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/claim-any")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"names": []}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+        // Out-of-namespace candidate rejected 403.
+        let bad_ns = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/claim-any")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"names": ["team-a.shard-1", "team-b.shard-2"]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ns.status(), StatusCode::FORBIDDEN);
+
+        // Claim first shard.
+        let c1 = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/claim-any")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"names": ["team-a.shard-1", "team-a.shard-2"], "ttl_seconds": 60})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1.status(), StatusCode::OK);
+        let b1: Value = serde_json::from_slice(
+            &axum::body::to_bytes(c1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b1["status"], "claimed");
+        assert_eq!(b1["name"], "team-a.shard-1");
+
+        // Second caller claims second shard.
+        let c2 = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/claim-any")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"names": ["team-a.shard-1", "team-a.shard-2"], "ttl_seconds": 60})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.status(), StatusCode::OK);
+        let b2: Value = serde_json::from_slice(
+            &axum::body::to_bytes(c2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b2["status"], "claimed");
+        assert_eq!(b2["name"], "team-a.shard-2");
+
+        // Third claim sees all_held with 409 Conflict and Retry-After header.
+        let c3 = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/claim-any")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"names": ["team-a.shard-1", "team-a.shard-2"], "ttl_seconds": 60})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c3.status(), StatusCode::CONFLICT);
+        assert!(c3.headers().contains_key(header::RETRY_AFTER));
+        let b3: Value = serde_json::from_slice(
+            &axum::body::to_bytes(c3.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b3["status"], "all_held");
+        assert_eq!(b3["checked"], 2);
+    }
+
+    #[tokio::test]
+    async fn counting_semaphore_enforces_max_holders_and_mode_exclusion() {
+        let (app, _tmp, _store, _uid) = test_app_with_store().await;
+        let mut leases = Vec::new();
+        for idx in 1..=3 {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post("/locks/team-a.gpu-pool/acquire")
+                        .header("authorization", "Bearer testtoken")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"ttl_seconds": 60, "max_holders": 3, "metadata": format!("slot-{idx}")})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["status"], "acquired");
+            assert_eq!(body["max_holders"], 3);
+            assert_eq!(body["active_holders"], idx);
+            leases.push(body["lease_id"].as_str().unwrap().to_string());
+        }
+
+        // 4th acquisition returns held with active_holders == 3.
+        let full = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.gpu-pool/acquire")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"ttl_seconds": 60, "max_holders": 3}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        let full_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(full.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full_body["status"], "held");
+        assert_eq!(full_body["max_holders"], 3);
+        assert_eq!(full_body["active_holders"], 3);
+
+        // Mutex acquire (max_holders = 1) or mismatched max_holders conflicts 409.
+        let mismatch = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.gpu-pool/acquire")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"ttl_seconds": 60}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+
+        // Status endpoint reports active_holders & max_holders.
+        let status = app
+            .clone()
+            .oneshot(
+                Request::get("/locks/team-a.gpu-pool")
+                    .header("authorization", "Bearer testtoken")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let st_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(status.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_body["status"], "held");
+        assert_eq!(st_body["max_holders"], 3);
+        assert_eq!(st_body["active_holders"], 3);
+
+        // Renewing one slot works independently.
+        let renew = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.gpu-pool/renew")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"lease_id": leases[0], "ttl_seconds": 90, "metadata": "slot-1-updated"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renew.status(), StatusCode::OK);
+
+        // Releasing one slot frees capacity for the 4th caller.
+        let rel = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.gpu-pool/release")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"lease_id": leases[0]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel.status(), StatusCode::OK);
+
+        let fourth = app
+            .clone()
+            .oneshot(
+                Request::post("/locks/team-a.gpu-pool/acquire")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"ttl_seconds": 60, "max_holders": 3}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fourth.status(), StatusCode::OK);
+        let fourth_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(fourth.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fourth_body["status"], "acquired");
+        assert_eq!(fourth_body["active_holders"], 3);
+    }
+
+    #[tokio::test]
+    async fn watch_lock_terminates_cleanly_on_shutdown_signal() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let db_path = temp_file.path().to_str().unwrap().to_string();
+        let config = Config {
+            bind_addr: "127.0.0.1:3000".to_string(),
+            database_url: db_path,
+            github_client_id: None,
+            github_client_secret: None,
+            github_redirect_uri: "http://localhost:3000/auth/github/callback".to_string(),
+            oauth_api_base_url: None,
+            oauth_dashboard_url: None,
+            admin_key: Some("test_admin_key".to_string()),
+            admin_username: None,
+            static_tokens: Some("testuser:testtoken".to_string()),
+            static_tokens_file: None,
+            local_registration_enabled: false,
+            public_elections_enabled: true,
+            max_public_elections: 100,
+            public_election_requests_per_minute: 600,
+            public_election_watch_streams_global: 100,
+            public_election_watch_streams_per_client: 8,
+            public_election_watch_max_seconds: 900,
+        };
+        let db: crate::store::DbConn = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(&config.database_url).unwrap(),
+        ));
+        let auth_service = AuthService::new(config.clone(), db.clone()).unwrap();
+        auth_service.seed_static_tokens().unwrap();
+        let lock_store = LockStore::new(db.clone(), 0).unwrap();
+        let session_store = crate::sessions::SessionStore::new(db.clone()).unwrap();
+        let webhook_store = crate::webhooks::WebhookStore::new(db).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let app_state = crate::app::AppState {
+            lock_handlers: LockHandlers::new(lock_store),
+            auth_service,
+            config,
+            metrics: crate::metrics::Metrics::new(),
+            public_election_rate_limiter: crate::rate_limit::PublicElectionRateLimiter::new(600),
+            public_election_watch_limiter: crate::rate_limit::PublicElectionWatchLimiter::new(
+                100, 8,
+            ),
+            session_store,
+            webhook_store,
+            shutdown_rx,
+        };
+        let app = axum::Router::new()
+            .route("/locks/:name/watch", axum::routing::get(watch_lock))
+            .with_state(app_state);
+
+        let response = app
+            .oneshot(
+                Request::get("/locks/shutdown-test/watch")
+                    .header("authorization", "Bearer testtoken")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        // Receive initial snapshot frame.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .unwrap();
+        assert!(first.is_some());
+
+        // Trigger shutdown; stream must close promptly instead of hanging.
+        shutdown_tx.send(true).unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .expect("watch stream must terminate on shutdown");
+        assert!(next.is_none());
     }
 }

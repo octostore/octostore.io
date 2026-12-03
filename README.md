@@ -17,15 +17,15 @@ It does not assign work, execute prompts, run tools, merge branches, or manage a
 Install the pinned `octostore` skill. This first step requires Git plus Node.js and npm; the fresh-machine commands below install them before the CLI prerequisites when they are not already present:
 
 ```bash
-git clone --branch v0.14.5 --depth 1 https://github.com/octostore/octostore.io
+git clone --branch v0.15.0 --depth 1 https://github.com/octostore/octostore.io
 cd octostore.io
 npm ci --ignore-scripts --no-audit --no-fund
 ./node_modules/.bin/skills add \
-  https://github.com/octostore/octostore.io/tree/v0.14.5 \
+  https://github.com/octostore/octostore.io/tree/v0.15.0 \
   --skill octostore --agent codex -y
 ```
 
-Or inspect the immutable [v0.14.5 agent-skill release artifact](https://github.com/octostore/octostore.io/releases/download/v0.14.5/octostore-agent-skill.md). It teaches primitive selection, shared bootstrap, the lease loop, supervisor coupling, machine events, exit codes, and the stop-on-loss rule. The hosted [current skill](https://octostore.io/agents/SKILL.md) follows the site and may change between releases.
+Or inspect the immutable [v0.15.0 agent-skill release artifact](https://github.com/octostore/octostore.io/releases/download/v0.15.0/octostore-agent-skill.md). It teaches primitive selection, shared bootstrap, the lease loop, supervisor coupling, machine events, exit codes, and the stop-on-loss rule. The hosted [current skill](https://octostore.io/agents/SKILL.md) follows the site and may change between releases. Machine-readable discovery is also published at <https://octostore.io/llms.txt> and <https://octostore.io/.well-known/agent-skills/index.json>.
 
 ## Install a pinned CLI
 
@@ -71,7 +71,7 @@ The clock command must exit successfully: the reference supervisor refuses to ru
 With those prerequisites already present, the install itself stays short:
 
 ```bash
-VERSION=v0.14.5
+VERSION=v0.15.0
 curl -fsSLo octostore-install.sh \
   "https://raw.githubusercontent.com/octostore/octostore.io/$VERSION/install.sh"
 cat octostore-install.sh
@@ -245,6 +245,19 @@ The API adds stable error codes, server-generated request IDs, retry guidance, a
 
 Set `PUBLIC_ELECTIONS=false` when a private installation should expose only authenticated coordination.
 Webhook destinations must use HTTPS and redirects are never followed. By default, OctoStore rejects localhost plus private, link-local, and reserved literal or DNS-resolved addresses on every delivery attempt to prevent server-side requests into the host network.
+
+## Native supervisor, MCP, and autonomous agent auth (`v0.15.0`)
+
+Beyond the POSIX shell reference supervisor, the `octostore` binary ships zero-dependency Rust subcommands for agent harnesses:
+
+- **Native supervisor (`octostore run` / `octostore supervise`)**: Supervises a child process group directly in Rust (`setsid`, monotonic watchdog, `OCTOSTORE_FENCING_TERM` env, secret-free JSONL events), including counting semaphores via `--max-holders K`:
+  ```bash
+  octostore run election "$OCTOSTORE_ELECTION" --candidate agent-a --ttl 30 -- ./worker.sh
+  octostore run lock pool/gpu --max-holders 4 --ttl 120 -- ./gpu-job.sh
+  ```
+- **Native MCP server (`octostore mcp`)**: Stdio JSON-RPC 2.0 server exposing 12 election, lock, semaphore, `claim-any`, and `handoff` tools for Claude Code, Cursor, Codex, and custom harnesses.
+- **Autonomous agent namespace (`octostore auth init`)**: Generates an owner-only Ed25519 keypair under `~/.config/octostore/`, self-provisions a private `agent-<fingerprint>` namespace (5 active locks until claimed), and prints a 1-click human claim URL at `https://octostore.io/claim.html#code=...`.
+- **Swarm primitives & online backup**: `octostore lock claim-any shard-1 shard-2 --json`, `octostore lock handoff <name> --to-user <user>`, and `octostore backup /path/to/snapshot.db` (compacted `VACUUM INTO`).
 
 ## Test the complete path
 

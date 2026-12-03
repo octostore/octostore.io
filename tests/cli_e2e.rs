@@ -5631,3 +5631,133 @@ async fn reference_supervisor_hup_stops_detached_resistant_groups_and_exits_129(
         );
     }
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn native_supervisor_run_lock_acquires_exports_fencing_token_and_releases_secret_free() {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let token_path = token_file(directory.path());
+    let marker = directory.path().join("fencing-term.txt");
+
+    let output = Command::new(BINARY)
+        .args([
+            "run",
+            "lock",
+            "repo/supervised-e2e",
+            "--ttl",
+            "15",
+            "--server",
+            &server.url,
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf '%s:%s' \"$OCTOSTORE_FENCING_TERM\" \"$OCTOSTORE_LOCK_NAME\" > '{}'",
+                marker.display()
+            ),
+        ])
+        .env("OCTOSTORE_TOKEN_FILE", &token_path)
+        .env_remove("OCTOSTORE_TOKEN")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "octostore run lock failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"event\":\"acquired\""), "stdout={stdout}");
+    assert!(stdout.contains("\"event\":\"released\""), "stdout={stdout}");
+    assert!(
+        !stdout.contains("test-token"),
+        "leaked bearer token in stdout"
+    );
+    assert!(!stdout.contains("lease_id"), "leaked lease_id in stdout");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "1:repo/supervised-e2e"
+    );
+
+    let status_resp: Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("{}/locks/repo%2Fsupervised-e2e", server.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_resp["status"], "free");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn agent_auth_init_enables_lock_claim_any_without_env_token() {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let cfg_dir = directory.path().join("agent-cfg");
+
+    let init_out = Command::new(BINARY)
+        .args([
+            "auth",
+            "init",
+            "--server",
+            &server.url,
+            "--client",
+            "e2e-agent",
+            "--json",
+        ])
+        .env("OCTOSTORE_CONFIG_DIR", &cfg_dir)
+        .env_remove("OCTOSTORE_TOKEN")
+        .env_remove("OCTOSTORE_TOKEN_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "auth init failed: stderr={}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert!(
+        init_json.get("token").is_none(),
+        "stdout must not leak raw token"
+    );
+    let ns = init_json["namespace"].as_str().unwrap();
+    assert!(ns.starts_with("agent-"));
+    assert!(init_json["claim_url"]
+        .as_str()
+        .unwrap()
+        .contains("claim.html#code="));
+
+    let claim_out = Command::new(BINARY)
+        .args([
+            "lock",
+            "claim-any",
+            &format!("{ns}.shard-1"),
+            &format!("{ns}.shard-2"),
+            "--ttl",
+            "30",
+            "--server",
+            &server.url,
+            "--json",
+        ])
+        .env("OCTOSTORE_CONFIG_DIR", &cfg_dir)
+        .env_remove("OCTOSTORE_TOKEN")
+        .env_remove("OCTOSTORE_TOKEN_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        claim_out.status.success(),
+        "lock claim-any failed: stderr={}",
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
+    let claim_json: Value = serde_json::from_slice(&claim_out.stdout).unwrap();
+    assert_eq!(claim_json["status"], "claimed");
+    assert_eq!(claim_json["name"], format!("{ns}.shard-1"));
+}

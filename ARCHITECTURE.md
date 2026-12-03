@@ -1,6 +1,6 @@
 # OctoStore architecture
 
-OctoStore is a single-node coordination plane for agent fleets and distributed workers. One Rust binary serves both the HTTP coordination API (`octostore` / `octostore serve`) and the agent-first coordination CLI (`election`, `lock`). Active leases live in memory and authority changes persist to SQLite in WAL mode before returning success.
+OctoStore is a single-node coordination plane for agent fleets and distributed workers. One Rust binary serves both the HTTP coordination API (`octostore` / `octostore serve`) and the agent-first coordination CLI (`election`, `lock`, `run`, `mcp`, `auth`, `backup`). Active leases live in memory and authority changes persist to SQLite in WAL mode before returning success.
 
 The design optimizes for an operator who wants one binary and one database file, not a new consensus cluster.
 
@@ -102,21 +102,23 @@ Private lock, session, and webhook routes use bearer tokens with explicit `ident
 - **Bounded watches**: `LockStore::watch_channels` enforces a hard cap (`16,384` channels), prunes idle channels, and emits capability-free `LockWatchEvent` payloads (omitting `lease_id`, `session_id`, `holder_id`, and `metadata`).
 - **Webhooks**: Outbound deliveries are HTTPS-only, disable proxies and redirects, reject private/loopback/link-local ranges, and pin resolved DNS addresses per delivery.
 
-## Agent-first CLI and supervision (`v0.14.x`)
+## Agent-first CLI, native supervision, and MCP (`v0.15.x`)
 
-The same binary ships `octostore election create|hold|status|watch` and `octostore lock hold|status|watch`, paired with the canonical `skills/octostore/SKILL.md` and `scripts/reference-supervisor.sh`:
+The same binary ships `octostore election create|hold|status|watch`, `octostore lock hold|status|watch|claim-any|handoff`, `octostore run` (`supervise`), `octostore mcp`, `octostore auth init|status`, and `octostore backup`, paired with the canonical `skills/octostore/SKILL.md`, `site/llms.txt`, `site/.well-known/agent-skills/index.json`, and `scripts/reference-supervisor.sh`:
 
 - Emits `schema_version: 1` JSONL lifecycle events with monotonic and suspend-inclusive (`CLOCK_BOOTTIME` / `CLOCK_MONOTONIC_RAW`) safety budgets.
-- Reads tokens via `O_NOFOLLOW | O_CLOEXEC` with owner and mode checks, fails closed on authority loss, and exits with deterministic codes (`0/11/20/64/70/130/143`).
-- `scripts/reference-supervisor.sh` gates worker start on `leader`/`acquired` and contains cooperative process groups via a detached guardian. Replacing this shell supervisor with a native Rust `octostore run` subcommand is planned for `v0.15`.
+- Reads tokens via `O_NOFOLLOW | O_CLOEXEC` with owner and mode checks (including `~/.config/octostore/agent.json` from `octostore auth init`), fails closed on authority loss, and exits with deterministic codes (`0/11/20/64/70/130/143`).
+- `octostore run` supervises child processes directly in Rust (`setsid` process groups, monotonic watchdog, `OCTOSTORE_FENCING_TERM` env) with zero shell dependencies, while `scripts/reference-supervisor.sh` remains tested for POSIX shell environments.
+- `octostore mcp` exposes 12 election, lock, semaphore, `claim-any`, and `handoff` tools over stdio JSON-RPC 2.0.
+- Autonomous agents can provision an Ed25519 keypair namespace (`POST /auth/agent`) capped at 5 active locks until claimed by a human via `https://octostore.io/claim.html#code=...`.
 
 ## Persistence and concurrency model
 
-SQLite runs in WAL mode through one process-local `DbConn` (`Arc<Mutex<Connection>>`) shared by `LockStore`, `AuthService`, `SessionStore`, and `WebhookStore`.
+SQLite runs in WAL mode (`synchronous=NORMAL`, `busy_timeout=5000`, `temp_store=MEMORY`, `cache_size=-16000`) through one process-local `DbConn` (`Arc<Mutex<Connection>>`) shared by `LockStore`, `AuthService`, `SessionStore`, and `WebhookStore`.
 
-- Tokio handles asynchronous HTTP, timers, SSE, and webhooks.
-- DashMap stores active leases in memory, while capacity-checked acquisitions currently serialize through `LockStore::admission_guard` and session-bound acquisitions through `SessionStore::lifecycle_guard`, with SQLite as the durable single-node writer boundary.
-- Planned for `v0.15`: offloading SQLite writes off Tokio worker threads, collapsing per-acquire SQLite transactions, caching user/ACL metadata in memory, and replacing O(N) capacity scans with atomic counters.
+- Tokio handles asynchronous HTTP, timers, SSE, and webhooks, with blocking SQLite mutations offloaded via `spawn_blocking` and graceful `tokio::sync::watch` shutdown across expiry loops and SSE watches.
+- DashMap stores active leases, counting semaphore slots (`max_holders = 2..=1000`), and in-memory user/ACL caches (`user_cache`, `acl_cache`), while O(1) atomic active-lock counters enforce capacity limits and single-transaction `BEGIN IMMEDIATE` commits persist fencing, lease, and ACL changes together.
+- Non-static bearer tokens are stored as SHA-256 hashes at rest (`sha256:<hex>`) with per-IP invalid-token rate limiting, while static tokens remain rollback-compatible with `v0.13.2`. Online compacted snapshots use parameterized `VACUUM INTO` (`octostore backup`).
 
 The service is single-node by design. Running two OctoStore processes against separate SQLite files creates two authorities and is unsafe. High availability would require consensus or a shared serializable store and is outside the current contract.
 

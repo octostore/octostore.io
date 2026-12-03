@@ -1,23 +1,29 @@
 use crate::{
     config::{parse_static_token_list, Config},
     error::{AppError, Result},
-    models::{AuthTokenResponse, GitHubTokenResponse, GitHubUser, User},
+    models::{
+        AgentClaimRequest, AgentClaimResponse, AgentClaimStatusResponse, AgentProvisionRequest,
+        AgentProvisionResponse, AuthTokenResponse, GitHubTokenResponse, GitHubUser, User,
+    },
 };
 use axum::{
-    extract::{Query, State},
-    http::{header, HeaderMap, HeaderValue},
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Json,
 };
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use rand::{rngs::OsRng, Rng, RngCore};
 use reqwest::Client;
-use rusqlite::{params, OptionalExtension};
+use ring::signature::{UnparsedPublicKey, ED25519};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -32,6 +38,28 @@ const IDENTITY_SOURCE_LEGACY: &str = "legacy";
 const IDENTITY_SOURCE_LOCAL: &str = "local";
 const IDENTITY_SOURCE_OAUTH: &str = "oauth";
 const IDENTITY_SOURCE_STATIC: &str = "static";
+const IDENTITY_SOURCE_AGENT: &str = "agent";
+const TOKEN_HASH_PREFIX: &str = "sha256:";
+const UNCLAIMED_AGENT_MAX_LOCKS: usize = 32;
+const AGENT_CLAIM_TTL_HOURS: i64 = 24;
+const AGENT_SIGNATURE_MAX_SKEW_SECS: i64 = 300;
+const INVALID_AUTH_WINDOW: Duration = Duration::from_secs(60);
+const INVALID_AUTH_MAX_ATTEMPTS: usize = 30;
+const INVALID_AUTH_MAX_CLIENTS: usize = 10_000;
+
+/// Computes the deterministic at-rest hash for a bearer token or claim code.
+pub fn hash_bearer_token(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    format!("{TOKEN_HASH_PREFIX}{}", hex::encode(digest))
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedUser {
+    pub username: String,
+    pub namespace: Option<String>,
+    pub identity_source: String,
+    pub max_active_locks: Option<usize>,
+}
 
 struct OAuthHandoff {
     response: AuthTokenResponse,
@@ -88,8 +116,12 @@ pub struct AuthService {
     pub db: crate::store::DbConn,
     http_client: Client,
     config: Config,
-    /// Cache: token → user_id (avoids SQLite mutex on every request)
-    token_cache: Arc<DashMap<String, Uuid>>,
+    /// Cache: sha256(token) → user_id (avoids SQLite mutex and plaintext tokens in RAM)
+    token_hash_cache: Arc<DashMap<String, Uuid>>,
+    /// Cache: user_id → CachedUser (avoids per-request SQLite namespace/username hits)
+    user_cache: Arc<DashMap<Uuid, CachedUser>>,
+    /// Bounded per-client-IP invalid bearer attempt tracker (brute-force throttle).
+    failed_auth_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     /// Browser-bound, one-time OAuth state values.
     oauth_states: Arc<Mutex<HashMap<String, Instant>>>,
     /// Short-lived one-time codes used to hand API credentials to the dashboard.
@@ -203,33 +235,147 @@ impl AuthService {
                 params![Uuid::nil().to_string()],
             )?;
 
+            conn.execute(
+                r#"
+            CREATE TABLE IF NOT EXISTS agent_identities (
+                id TEXT PRIMARY KEY,
+                public_key_b64 TEXT NOT NULL UNIQUE,
+                fingerprint TEXT NOT NULL UNIQUE,
+                namespace TEXT NOT NULL UNIQUE,
+                token_hash TEXT NOT NULL UNIQUE,
+                client_name TEXT NOT NULL,
+                claimed_by_user_id TEXT,
+                claimed_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            "#,
+                [],
+            )?;
+
+            conn.execute(
+                r#"
+            CREATE TABLE IF NOT EXISTS agent_claim_codes (
+                code_hash TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                claimed_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            "#,
+                [],
+            )?;
+
             info!("Database initialized at: {}", config.database_url);
         }
 
-        // Pre-load existing tokens into cache
-        let token_cache = DashMap::new();
+        // Pre-load existing tokens and users into memory caches, migrating legacy
+        // plaintext non-static user tokens to sha256 hashes at rest.
+        let token_hash_cache = DashMap::new();
+        let user_cache = DashMap::new();
         {
-            let conn = db.lock().unwrap();
-            let mut stmt =
-                conn.prepare("SELECT token, id, identity_source FROM users WHERE id <> ?")?;
-            let rows = stmt.query_map(params![Uuid::nil().to_string()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            for (token, id, identity_source) in rows.flatten() {
-                if !Self::identity_source_is_active(&config, &identity_source) {
-                    continue;
-                }
-                if let Ok(uuid) = Uuid::parse_str(&id) {
-                    if !uuid.is_nil() {
-                        token_cache.insert(token, uuid);
+            let mut conn = db.lock().unwrap();
+            let mut to_migrate: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT token, id, github_username, namespace, identity_source FROM users WHERE id <> ?",
+                )?;
+                let rows = stmt.query_map(params![Uuid::nil().to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                for (stored_token, id, username, namespace, identity_source) in rows.flatten() {
+                    let Ok(uuid) = Uuid::parse_str(&id) else {
+                        continue;
+                    };
+                    if uuid.is_nil() {
+                        continue;
+                    }
+                    let token_hash = if identity_source == IDENTITY_SOURCE_STATIC {
+                        if stored_token.starts_with(TOKEN_HASH_PREFIX) {
+                            stored_token.clone()
+                        } else {
+                            hash_bearer_token(&stored_token)
+                        }
+                    } else if stored_token.starts_with(TOKEN_HASH_PREFIX) {
+                        stored_token.clone()
+                    } else {
+                        let hashed = hash_bearer_token(&stored_token);
+                        to_migrate.push((id.clone(), hashed.clone()));
+                        hashed
+                    };
+
+                    user_cache.insert(
+                        uuid,
+                        CachedUser {
+                            username,
+                            namespace,
+                            identity_source: identity_source.clone(),
+                            max_active_locks: None,
+                        },
+                    );
+                    if Self::identity_source_is_active(&config, &identity_source) {
+                        token_hash_cache.insert(token_hash, uuid);
                     }
                 }
             }
-            info!("Loaded {} tokens into auth cache", token_cache.len());
+
+            if !to_migrate.is_empty() {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for (id, hashed) in &to_migrate {
+                    tx.execute(
+                        "UPDATE users SET token = ? WHERE id = ?",
+                        params![hashed, id],
+                    )?;
+                }
+                tx.commit()?;
+                info!(
+                    "Migrated {} user tokens to hashed storage at rest",
+                    to_migrate.len()
+                );
+            }
+
+            // Preload anonymous / claimed Ed25519 agent identities.
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, fingerprint, namespace, token_hash, claimed_by_user_id FROM agent_identities",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+                for (id, fingerprint, namespace, token_hash, claimed_by) in rows.flatten() {
+                    if let Ok(uuid) = Uuid::parse_str(&id) {
+                        if !uuid.is_nil() {
+                            token_hash_cache.insert(token_hash, uuid);
+                            user_cache.insert(
+                                uuid,
+                                CachedUser {
+                                    username: format!("agent-{fingerprint}"),
+                                    namespace: Some(namespace),
+                                    identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                                    max_active_locks: if claimed_by.is_some() {
+                                        None
+                                    } else {
+                                        Some(UNCLAIMED_AGENT_MAX_LOCKS)
+                                    },
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            info!("Loaded {} tokens into auth cache", token_hash_cache.len());
         }
 
         let http_client = Client::builder()
@@ -241,7 +387,9 @@ impl AuthService {
             db,
             http_client,
             config,
-            token_cache: Arc::new(token_cache),
+            token_hash_cache: Arc::new(token_hash_cache),
+            user_cache: Arc::new(user_cache),
+            failed_auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             oauth_states: Arc::new(Mutex::new(HashMap::new())),
             oauth_handoffs: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -319,6 +467,8 @@ impl AuthService {
         enum SeedAction {
             Existing {
                 user_id: Uuid,
+                username: String,
+                namespace: Option<String>,
                 token: String,
             },
             Insert {
@@ -338,18 +488,20 @@ impl AuthService {
         // conflict before issuing the first INSERT.
         for (username, token) in pairs {
             let local_id = username_to_local_id(&username) as i64;
+            let token_hash = hash_bearer_token(&token);
             let mut statement = transaction.prepare(
-                "SELECT id, github_id, github_username, token, identity_source FROM users \
-                 WHERE github_id = ? OR github_username = ? COLLATE NOCASE OR token = ?",
+                "SELECT id, github_id, github_username, token, identity_source, namespace FROM users \
+                 WHERE github_id = ? OR github_username = ? COLLATE NOCASE OR token = ? OR token = ?",
             )?;
             let matches = statement
-                .query_map(params![local_id, username, token], |row| {
+                .query_map(params![local_id, username, token, token_hash], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -363,14 +515,20 @@ impl AuthService {
                     token,
                     created_at: Utc::now().to_rfc3339(),
                 }),
-                [(stored_id, stored_local_id, stored_username, stored_token, stored_source)]
-                    if *stored_local_id == local_id
-                        && stored_username.eq_ignore_ascii_case(&username)
-                        && stored_token == &token
-                        && matches!(
-                            stored_source.as_str(),
-                            IDENTITY_SOURCE_LEGACY | IDENTITY_SOURCE_STATIC
-                        ) =>
+                [(
+                    stored_id,
+                    stored_local_id,
+                    stored_username,
+                    stored_token,
+                    stored_source,
+                    stored_namespace,
+                )] if *stored_local_id == local_id
+                    && stored_username.eq_ignore_ascii_case(&username)
+                    && (stored_token == &token || stored_token == &token_hash)
+                    && matches!(
+                        stored_source.as_str(),
+                        IDENTITY_SOURCE_LEGACY | IDENTITY_SOURCE_STATIC
+                    ) =>
                 {
                     let user_id = Uuid::parse_str(stored_id)?;
                     if user_id.is_nil() {
@@ -379,7 +537,12 @@ impl AuthService {
                                 .to_string(),
                         ));
                     }
-                    actions.push(SeedAction::Existing { user_id, token });
+                    actions.push(SeedAction::Existing {
+                        user_id,
+                        username: stored_username.clone(),
+                        namespace: stored_namespace.clone(),
+                        token,
+                    });
                 }
                 _ => {
                     return Err(AppError::Conflict(
@@ -407,10 +570,10 @@ impl AuthService {
             }
         }
         for action in &actions {
-            if let SeedAction::Existing { user_id, .. } = action {
+            if let SeedAction::Existing { user_id, token, .. } = action {
                 transaction.execute(
-                    "UPDATE users SET identity_source = 'static' WHERE id = ?",
-                    params![user_id.to_string()],
+                    "UPDATE users SET identity_source = 'static', token = ? WHERE id = ?",
+                    params![token, user_id.to_string()],
                 )?;
             }
         }
@@ -418,11 +581,31 @@ impl AuthService {
 
         // Cache mutation happens only after the all-or-nothing DB commit.
         for action in actions {
-            let (user_id, token) = match action {
-                SeedAction::Existing { user_id, token }
-                | SeedAction::Insert { user_id, token, .. } => (user_id, token),
+            let (user_id, username, namespace, token) = match action {
+                SeedAction::Existing {
+                    user_id,
+                    username,
+                    namespace,
+                    token,
+                } => (user_id, username, namespace, token),
+                SeedAction::Insert {
+                    user_id,
+                    username,
+                    token,
+                    ..
+                } => (user_id, username, None, token),
             };
-            self.token_cache.insert(token, user_id);
+            self.token_hash_cache
+                .insert(hash_bearer_token(&token), user_id);
+            self.user_cache.insert(
+                user_id,
+                CachedUser {
+                    username,
+                    namespace,
+                    identity_source: IDENTITY_SOURCE_STATIC.to_string(),
+                    max_active_locks: None,
+                },
+            );
             info!("Static token seeded");
         }
 
@@ -477,6 +660,7 @@ impl AuthService {
         let local_id = username_to_local_id(username) as i64;
         let user_id = Uuid::new_v4();
         let token = self.generate_token();
+        let token_hash = hash_bearer_token(&token);
         let created_at = Utc::now().to_rfc3339();
         {
             let conn = self.db.lock().unwrap();
@@ -499,13 +683,22 @@ impl AuthService {
                     user_id.to_string(),
                     local_id,
                     username,
-                    token,
+                    token_hash,
                     desired_namespace,
                     created_at
                 ],
             )?;
         }
-        self.token_cache.insert(token.clone(), user_id);
+        self.token_hash_cache.insert(token_hash, user_id);
+        self.user_cache.insert(
+            user_id,
+            CachedUser {
+                username: username.to_string(),
+                namespace: desired_namespace.clone(),
+                identity_source: IDENTITY_SOURCE_LOCAL.to_string(),
+                max_active_locks: None,
+            },
+        );
 
         Ok(RegisterResponse {
             token,
@@ -735,6 +928,14 @@ impl AuthService {
                 ));
             }
 
+            let old_token_hash = if user.token.starts_with(TOKEN_HASH_PREFIX) {
+                user.token.clone()
+            } else {
+                hash_bearer_token(&user.token)
+            };
+            let fresh_token = self.generate_token();
+            let fresh_token_hash = hash_bearer_token(&fresh_token);
+
             if user.github_username != github_user.login {
                 let conflicting_user: Option<String> = conn
                     .query_row(
@@ -749,11 +950,28 @@ impl AuthService {
                     ));
                 }
                 conn.execute(
-                    "UPDATE users SET github_username = ? WHERE id = ? AND identity_source = 'oauth'",
-                    params![github_user.login, user.id.to_string()],
+                    "UPDATE users SET github_username = ?, token = ? WHERE id = ? AND identity_source = 'oauth'",
+                    params![github_user.login, fresh_token_hash, user.id.to_string()],
                 )?;
                 user.github_username = github_user.login;
+            } else {
+                conn.execute(
+                    "UPDATE users SET token = ? WHERE id = ? AND identity_source = 'oauth'",
+                    params![fresh_token_hash, user.id.to_string()],
+                )?;
             }
+            self.token_hash_cache.remove(&old_token_hash);
+            self.token_hash_cache.insert(fresh_token_hash, user.id);
+            self.user_cache.insert(
+                user.id,
+                CachedUser {
+                    username: user.github_username.clone(),
+                    namespace: user.namespace.clone(),
+                    identity_source: IDENTITY_SOURCE_OAUTH.to_string(),
+                    max_active_locks: None,
+                },
+            );
+            user.token = fresh_token;
             debug!("Existing OAuth user logged in: {}", user.github_username);
             return Ok(user);
         }
@@ -790,13 +1008,33 @@ impl AuthService {
 
             let user_id = Uuid::parse_str(&stored.id)?;
             let token = self.generate_token();
+            let token_hash = hash_bearer_token(&token);
+            let old_token_hash = if stored.token.starts_with(TOKEN_HASH_PREFIX) {
+                stored.token.clone()
+            } else {
+                hash_bearer_token(&stored.token)
+            };
             conn.execute(
                 "UPDATE users SET github_id = ?, github_username = ?, token = ?, \
                  identity_source = 'oauth' WHERE id = ?",
-                params![github_id, github_user.login, token, user_id.to_string()],
+                params![
+                    github_id,
+                    github_user.login,
+                    token_hash,
+                    user_id.to_string()
+                ],
             )?;
-            self.token_cache.remove(&stored.token);
-            self.token_cache.insert(token.clone(), user_id);
+            self.token_hash_cache.remove(&old_token_hash);
+            self.token_hash_cache.insert(token_hash, user_id);
+            self.user_cache.insert(
+                user_id,
+                CachedUser {
+                    username: github_user.login.clone(),
+                    namespace: stored.namespace.clone(),
+                    identity_source: IDENTITY_SOURCE_OAUTH.to_string(),
+                    max_active_locks: None,
+                },
+            );
             return Ok(User {
                 id: user_id,
                 github_id: github_user.id,
@@ -811,6 +1049,7 @@ impl AuthService {
 
         let user_id = Uuid::new_v4();
         let token = self.generate_token();
+        let token_hash = hash_bearer_token(&token);
         let created_at = Utc::now();
 
         conn.execute(
@@ -821,7 +1060,7 @@ impl AuthService {
                 user_id.to_string(),
                 github_id,
                 github_user.login,
-                token,
+                token_hash,
                 Option::<String>::None,
                 created_at.to_rfc3339()
             ],
@@ -836,7 +1075,16 @@ impl AuthService {
             created_at,
         };
 
-        self.token_cache.insert(user.token.clone(), user.id);
+        self.token_hash_cache.insert(token_hash, user.id);
+        self.user_cache.insert(
+            user.id,
+            CachedUser {
+                username: user.github_username.clone(),
+                namespace: None,
+                identity_source: IDENTITY_SOURCE_OAUTH.to_string(),
+                max_active_locks: None,
+            },
+        );
         info!("New user created: {}", user.github_username);
         Ok(user)
     }
@@ -847,43 +1095,113 @@ impl AuthService {
 
     pub async fn rotate_token(&self, current_token: &str) -> Result<String> {
         let conn = self.db.lock().unwrap();
+        let current_hash = hash_bearer_token(current_token);
         let new_token = self.generate_token();
+        let new_hash = hash_bearer_token(&new_token);
+
         let existing: Option<(String, String)> = conn
             .query_row(
-                "SELECT id, identity_source FROM users WHERE token = ? AND id <> ?",
-                params![current_token, Uuid::nil().to_string()],
+                "SELECT id, identity_source FROM users \
+                 WHERE (token = ?1 OR (identity_source = 'static' AND token = ?2)) AND id <> ?3",
+                params![current_hash, current_token, Uuid::nil().to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((user_id, identity_source)) = existing else {
+
+        if let Some((user_id, identity_source)) = existing {
+            if !Self::identity_source_is_active(&self.config, &identity_source) {
+                return Err(AppError::Unauthorized);
+            }
+            if identity_source == IDENTITY_SOURCE_STATIC {
+                return Err(AppError::Forbidden(
+                    "static tokens are configured by the server and cannot be rotated".to_string(),
+                ));
+            }
+            let user_id = Uuid::parse_str(&user_id)?;
+            let updated_rows = conn.execute(
+                "UPDATE users SET token = ? WHERE token = ? AND id = ?",
+                params![new_hash, current_hash, user_id.to_string()],
+            )?;
+            if updated_rows == 0 {
+                return Err(AppError::Unauthorized);
+            }
+            self.token_hash_cache.remove(&current_hash);
+            self.token_hash_cache.insert(new_hash, user_id);
+            return Ok(new_token);
+        }
+
+        // Also support token rotation for provisioned Ed25519 agent identities.
+        let agent_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM agent_identities WHERE token_hash = ?",
+                params![current_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(agent_id_str) = agent_id else {
             return Err(AppError::Unauthorized);
         };
-        if !Self::identity_source_is_active(&self.config, &identity_source) {
-            return Err(AppError::Unauthorized);
-        }
-        if identity_source == IDENTITY_SOURCE_STATIC {
-            return Err(AppError::Forbidden(
-                "static tokens are configured by the server and cannot be rotated".to_string(),
-            ));
-        }
-        let user_id = Uuid::parse_str(&user_id)?;
-
+        let agent_uuid = Uuid::parse_str(&agent_id_str)?;
         let updated_rows = conn.execute(
-            "UPDATE users SET token = ? WHERE token = ? AND id = ?",
-            params![new_token, current_token, user_id.to_string()],
+            "UPDATE agent_identities SET token_hash = ? WHERE token_hash = ? AND id = ?",
+            params![new_hash, current_hash, agent_id_str],
         )?;
-
         if updated_rows == 0 {
             return Err(AppError::Unauthorized);
         }
-
-        self.token_cache.remove(current_token);
-        self.token_cache.insert(new_token.clone(), user_id);
-
+        self.token_hash_cache.remove(&current_hash);
+        self.token_hash_cache.insert(new_hash, agent_uuid);
         Ok(new_token)
     }
 
+    fn auth_client_key(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get("cf-connecting-ip")
+            .or_else(|| headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
+    fn check_invalid_auth_limit(&self, client_key: &str) -> Result<()> {
+        let now = Instant::now();
+        let mut map = self.failed_auth_attempts.lock().unwrap();
+        if let Some(entries) = map.get_mut(client_key) {
+            entries.retain(|ts| now.duration_since(*ts) < INVALID_AUTH_WINDOW);
+            if entries.len() >= INVALID_AUTH_MAX_ATTEMPTS {
+                return Err(AppError::RateLimited {
+                    retry_after_seconds: INVALID_AUTH_WINDOW.as_secs(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_invalid_auth(&self, client_key: &str) {
+        let now = Instant::now();
+        let mut map = self.failed_auth_attempts.lock().unwrap();
+        if map.len() >= INVALID_AUTH_MAX_CLIENTS && !map.contains_key(client_key) {
+            map.retain(|_, entries| {
+                entries.retain(|ts| now.duration_since(*ts) < INVALID_AUTH_WINDOW);
+                !entries.is_empty()
+            });
+            if map.len() >= INVALID_AUTH_MAX_CLIENTS {
+                return;
+            }
+        }
+        let entries = map.entry(client_key.to_string()).or_default();
+        entries.retain(|ts| now.duration_since(*ts) < INVALID_AUTH_WINDOW);
+        entries.push(now);
+    }
+
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Uuid> {
+        let client_key = Self::auth_client_key(headers);
+        if let Some(ref key) = client_key {
+            self.check_invalid_auth_limit(key)?;
+        }
+
         let bearer_token = headers
             .get("authorization")
             .and_then(|h| h.to_str().ok())
@@ -904,33 +1222,479 @@ impl AuthService {
         }
 
         let token = bearer_token.ok_or(AppError::MissingAuth)?;
+        let token_hash = hash_bearer_token(token);
 
-        if let Some(user_id) = self.token_cache.get(token).map(|value| *value) {
+        if let Some(user_id) = self.token_hash_cache.get(&token_hash).map(|value| *value) {
             if !user_id.is_nil() {
                 return Ok(user_id);
             }
-            self.token_cache.remove(token);
+            self.token_hash_cache.remove(&token_hash);
         }
 
         let conn = self.db.lock().unwrap();
-        let (user_id, identity_source): (String, String) = conn
+        let user_row: Option<(String, String, Option<String>, String)> = conn
             .query_row(
-                "SELECT id, identity_source FROM users WHERE token = ? AND id <> ?",
-                params![token, Uuid::nil().to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT id, github_username, namespace, identity_source FROM users \
+                 WHERE (token = ?1 OR (identity_source = 'static' AND token = ?2)) AND id <> ?3",
+                params![token_hash, token, Uuid::nil().to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .optional()?
-            .ok_or(AppError::Unauthorized)?;
-        if !Self::identity_source_is_active(&self.config, &identity_source) {
-            return Err(AppError::Unauthorized);
+            .optional()?;
+
+        if let Some((user_id, username, namespace, identity_source)) = user_row {
+            if !Self::identity_source_is_active(&self.config, &identity_source) {
+                if let Some(ref key) = client_key {
+                    self.record_invalid_auth(key);
+                }
+                return Err(AppError::Unauthorized);
+            }
+            let uuid = Uuid::parse_str(&user_id)?;
+            if uuid.is_nil() {
+                return Err(AppError::Unauthorized);
+            }
+            self.token_hash_cache.insert(token_hash, uuid);
+            self.user_cache.insert(
+                uuid,
+                CachedUser {
+                    username,
+                    namespace,
+                    identity_source,
+                    max_active_locks: None,
+                },
+            );
+            return Ok(uuid);
         }
 
-        let uuid = Uuid::parse_str(&user_id)?;
-        if uuid.is_nil() {
-            return Err(AppError::Unauthorized);
+        let agent_row: Option<(String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, fingerprint, namespace, claimed_by_user_id FROM agent_identities WHERE token_hash = ?",
+                params![token_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((agent_id, fingerprint, namespace, claimed_by)) = agent_row {
+            let uuid = Uuid::parse_str(&agent_id)?;
+            if !uuid.is_nil() {
+                self.token_hash_cache.insert(token_hash, uuid);
+                self.user_cache.insert(
+                    uuid,
+                    CachedUser {
+                        username: format!("agent-{fingerprint}"),
+                        namespace: Some(namespace),
+                        identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                        max_active_locks: if claimed_by.is_some() {
+                            None
+                        } else {
+                            Some(UNCLAIMED_AGENT_MAX_LOCKS)
+                        },
+                    },
+                );
+                return Ok(uuid);
+            }
         }
-        self.token_cache.insert(token.to_string(), uuid);
-        Ok(uuid)
+
+        if let Some(ref key) = client_key {
+            self.record_invalid_auth(key);
+        }
+        Err(AppError::Unauthorized)
+    }
+
+    /// Provisions or re-authenticates an anonymous Ed25519 agent identity.
+    /// Returns `(created_new, response)`.
+    pub fn provision_agent_identity(
+        &self,
+        req: &AgentProvisionRequest,
+    ) -> Result<(bool, AgentProvisionResponse)> {
+        let pk_bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.public_key.trim())
+            .or_else(|_| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(req.public_key.trim())
+            })
+            .map_err(|_| AppError::InvalidInput("public_key must be valid base64".to_string()))?;
+        if pk_bytes.len() != 32 {
+            return Err(AppError::InvalidInput(
+                "public_key must decode to exactly 32 raw Ed25519 bytes".to_string(),
+            ));
+        }
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.signature.trim())
+            .or_else(|_| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(req.signature.trim())
+            })
+            .map_err(|_| AppError::InvalidInput("signature must be valid base64".to_string()))?;
+        if sig_bytes.len() != 64 {
+            return Err(AppError::InvalidInput(
+                "signature must decode to exactly 64 Ed25519 signature bytes".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        if (now.timestamp() - req.timestamp_unix).abs() > AGENT_SIGNATURE_MAX_SKEW_SECS {
+            return Err(AppError::InvalidInput(
+                "timestamp_unix must be within 300 seconds of server UTC time".to_string(),
+            ));
+        }
+
+        let message = format!(
+            "octostore-agent-v1:{}:{}",
+            req.public_key.trim(),
+            req.timestamp_unix
+        );
+        UnparsedPublicKey::new(&ED25519, &pk_bytes)
+            .verify(message.as_bytes(), &sig_bytes)
+            .map_err(|_| AppError::Unauthorized)?;
+
+        let client_name = req
+            .client
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent");
+        if client_name.len() > 64
+            || !client_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        {
+            return Err(AppError::InvalidInput(
+                "client must be 1-64 safe ASCII characters".to_string(),
+            ));
+        }
+
+        let canonical_pk = base64::engine::general_purpose::STANDARD.encode(&pk_bytes);
+        let fp_digest = Sha256::digest(&pk_bytes);
+        let fingerprint = hex::encode(&fp_digest[..8]);
+        let namespace = format!("agent-{fingerprint}");
+        let raw_token = self.generate_token();
+        let token_hash = hash_bearer_token(&raw_token);
+
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, token_hash, claimed_by_user_id FROM agent_identities WHERE public_key_b64 = ?",
+                params![canonical_pk],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let (created_new, agent_id, old_hash, claimed) =
+            if let Some((id_str, old_hash, claimed_by)) = existing {
+                let uuid = Uuid::parse_str(&id_str)?;
+                tx.execute(
+                    "UPDATE agent_identities SET token_hash = ?, client_name = ? WHERE id = ?",
+                    params![token_hash, client_name, id_str],
+                )?;
+                (false, uuid, Some(old_hash), claimed_by.is_some())
+            } else {
+                let uuid = Uuid::new_v4();
+                tx.execute(
+                    "INSERT INTO agent_identities \
+                 (id, public_key_b64, fingerprint, namespace, token_hash, client_name, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        uuid.to_string(),
+                        canonical_pk,
+                        fingerprint,
+                        namespace,
+                        token_hash,
+                        client_name,
+                        now.to_rfc3339()
+                    ],
+                )?;
+                (true, uuid, None, false)
+            };
+
+        let (claim_url, claim_expires_at) = if claimed {
+            (None, None)
+        } else {
+            let claim_code = Self::random_urlsafe_secret();
+            let claim_code_hash = hash_bearer_token(&claim_code);
+            let expires_at = now + chrono::Duration::hours(AGENT_CLAIM_TTL_HOURS);
+            tx.execute(
+                "DELETE FROM agent_claim_codes WHERE agent_id = ? AND claimed_at IS NULL",
+                params![agent_id.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_claim_codes (code_hash, agent_id, expires_at, created_at) \
+                 VALUES (?, ?, ?, ?)",
+                params![
+                    claim_code_hash,
+                    agent_id.to_string(),
+                    expires_at.to_rfc3339(),
+                    now.to_rfc3339()
+                ],
+            )?;
+            let base = self.claim_base_url();
+            (
+                Some(format!("{base}/claim.html#code={claim_code}")),
+                Some(expires_at),
+            )
+        };
+
+        tx.commit()?;
+
+        if let Some(old_hash) = old_hash {
+            self.token_hash_cache.remove(&old_hash);
+        }
+        self.token_hash_cache.insert(token_hash, agent_id);
+        let max_active_locks = if claimed {
+            100
+        } else {
+            UNCLAIMED_AGENT_MAX_LOCKS
+        };
+        self.user_cache.insert(
+            agent_id,
+            CachedUser {
+                username: format!("agent-{fingerprint}"),
+                namespace: Some(namespace.clone()),
+                identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                max_active_locks: if claimed {
+                    None
+                } else {
+                    Some(UNCLAIMED_AGENT_MAX_LOCKS)
+                },
+            },
+        );
+
+        Ok((
+            created_new,
+            AgentProvisionResponse {
+                agent_id,
+                namespace,
+                token: raw_token,
+                fingerprint,
+                claimed,
+                claim_url,
+                claim_expires_at,
+                max_active_locks,
+            },
+        ))
+    }
+
+    fn claim_base_url(&self) -> String {
+        if let Some(dashboard) = &self.config.oauth_dashboard_url {
+            if let Some((origin, _)) = dashboard.rsplit_once('/') {
+                if origin.starts_with("http://") || origin.starts_with("https://") {
+                    return origin.trim_end_matches('/').to_string();
+                }
+            }
+        }
+        "https://octostore.io".to_string()
+    }
+
+    pub fn get_agent_claim_status(&self, code: &str) -> Result<AgentClaimStatusResponse> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Err(AppError::NotFound("claim code".to_string()));
+        }
+        let code_hash = hash_bearer_token(trimmed);
+        let conn = self.db.lock().unwrap();
+        let row: Option<(String, String, String, Option<String>, String)> = conn
+            .query_row(
+                "SELECT a.namespace, a.fingerprint, a.client_name, c.claimed_at, c.expires_at \
+                 FROM agent_claim_codes c \
+                 JOIN agent_identities a ON a.id = c.agent_id \
+                 WHERE c.code_hash = ?",
+                params![code_hash],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((namespace, fingerprint, client_name, claimed_at, expires_at_str)) = row else {
+            return Err(AppError::NotFound("claim code".to_string()));
+        };
+        let expires_at = DateTime::parse_from_rfc3339(&expires_at_str)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?
+            .with_timezone(&Utc);
+        if claimed_at.is_some() || expires_at <= Utc::now() {
+            return Err(AppError::NotFound("claim code".to_string()));
+        }
+        Ok(AgentClaimStatusResponse {
+            namespace,
+            fingerprint,
+            client_name,
+            claimed: false,
+            expires_at,
+        })
+    }
+
+    pub fn claim_agent_identity(
+        &self,
+        claimant_user_id: Uuid,
+        code: &str,
+    ) -> Result<AgentClaimResponse> {
+        if self.is_agent_identity(claimant_user_id) {
+            return Err(AppError::Forbidden(
+                "an anonymous agent identity cannot claim another agent namespace".to_string(),
+            ));
+        }
+        let claimant_name = self
+            .get_user_by_id(&claimant_user_id.to_string())?
+            .ok_or(AppError::Unauthorized)?;
+
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Err(AppError::NotFound("claim code".to_string()));
+        }
+        let code_hash = hash_bearer_token(trimmed);
+        let now = Utc::now();
+        let new_token = self.generate_token();
+        let new_token_hash = hash_bearer_token(&new_token);
+
+        struct ClaimRow {
+            agent_id_str: String,
+            namespace: String,
+            fingerprint: String,
+            old_token_hash: String,
+            already_claimed_by: Option<String>,
+            code_claimed_at: Option<String>,
+            expires_at_str: String,
+        }
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<ClaimRow> = tx
+            .query_row(
+                "SELECT a.id, a.namespace, a.fingerprint, a.token_hash, a.claimed_by_user_id, c.claimed_at, c.expires_at \
+                 FROM agent_claim_codes c \
+                 JOIN agent_identities a ON a.id = c.agent_id \
+                 WHERE c.code_hash = ?",
+                params![code_hash],
+                |row| {
+                    Ok(ClaimRow {
+                        agent_id_str: row.get(0)?,
+                        namespace: row.get(1)?,
+                        fingerprint: row.get(2)?,
+                        old_token_hash: row.get(3)?,
+                        already_claimed_by: row.get(4)?,
+                        code_claimed_at: row.get(5)?,
+                        expires_at_str: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(ClaimRow {
+            agent_id_str,
+            namespace,
+            fingerprint,
+            old_token_hash,
+            already_claimed_by,
+            code_claimed_at,
+            expires_at_str,
+        }) = row
+        else {
+            return Err(AppError::NotFound("claim code".to_string()));
+        };
+        let expires_at = DateTime::parse_from_rfc3339(&expires_at_str)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?
+            .with_timezone(&Utc);
+        if code_claimed_at.is_some() || already_claimed_by.is_some() || expires_at <= now {
+            return Err(AppError::Conflict(
+                "claim code is expired or already claimed".to_string(),
+            ));
+        }
+
+        let agent_id = Uuid::parse_str(&agent_id_str)?;
+        let claimed_at_str = now.to_rfc3339();
+        tx.execute(
+            "UPDATE agent_claim_codes SET claimed_at = ? WHERE code_hash = ?",
+            params![claimed_at_str, code_hash],
+        )?;
+        tx.execute(
+            "UPDATE agent_identities SET claimed_by_user_id = ?, claimed_at = ?, token_hash = ? WHERE id = ?",
+            params![
+                claimant_user_id.to_string(),
+                claimed_at_str,
+                new_token_hash,
+                agent_id_str
+            ],
+        )?;
+        tx.commit()?;
+
+        self.token_hash_cache.remove(&old_token_hash);
+        self.token_hash_cache.insert(new_token_hash, agent_id);
+        self.user_cache.insert(
+            agent_id,
+            CachedUser {
+                username: format!("agent-{fingerprint}"),
+                namespace: Some(namespace.clone()),
+                identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                max_active_locks: None,
+            },
+        );
+
+        Ok(AgentClaimResponse {
+            agent_id,
+            namespace,
+            fingerprint,
+            claimed_by: claimant_name,
+            claimed_at: now,
+            token: new_token,
+        })
+    }
+
+    pub fn is_agent_identity(&self, user_id: Uuid) -> bool {
+        if let Some(cached) = self.user_cache.get(&user_id) {
+            return cached.identity_source == IDENTITY_SOURCE_AGENT;
+        }
+        false
+    }
+
+    pub fn get_user_max_active_locks(&self, user_id: Uuid, default_limit: usize) -> usize {
+        if let Some(cached) = self.user_cache.get(&user_id) {
+            return cached.max_active_locks.unwrap_or(default_limit);
+        }
+        default_limit
+    }
+
+    pub fn resolve_user_identifier(&self, identifier: &str) -> Result<Option<Uuid>> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            if uuid.is_nil() {
+                return Ok(Some(uuid));
+            }
+            if self.user_cache.contains_key(&uuid) {
+                return Ok(Some(uuid));
+            }
+            if self.get_user_by_id(&uuid.to_string())?.is_some() {
+                return Ok(Some(uuid));
+            }
+            return Ok(None);
+        }
+
+        for entry in self.user_cache.iter() {
+            if entry.value().username.eq_ignore_ascii_case(trimmed) {
+                return Ok(Some(*entry.key()));
+            }
+        }
+        let conn = self.db.lock().unwrap();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT id FROM users WHERE github_username = ? COLLATE NOCASE",
+                params![trimmed],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id_str) = found {
+            return Ok(Uuid::parse_str(&id_str).ok());
+        }
+        let agent_found: Option<String> = conn
+            .query_row(
+                "SELECT id FROM agent_identities WHERE namespace = ? COLLATE NOCASE",
+                params![trimmed],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(agent_found.and_then(|s| Uuid::parse_str(&s).ok()))
     }
     fn generate_token(&self) -> String {
         let mut rng = rand::thread_rng();
@@ -961,17 +1725,70 @@ impl AuthService {
         Ok(())
     }
 
-    pub fn get_user_namespace(&self, user_id: Uuid) -> Result<Option<String>> {
+    #[allow(dead_code)]
+    pub fn set_user_namespace(&self, user_id: Uuid, namespace: Option<String>) -> Result<()> {
         let conn = self.db.lock().unwrap();
-        let namespace = conn
+        conn.execute(
+            "UPDATE users SET namespace = ? WHERE id = ?",
+            params![namespace, user_id.to_string()],
+        )?;
+        if let Some(mut cached) = self.user_cache.get_mut(&user_id) {
+            cached.namespace = namespace;
+        }
+        Ok(())
+    }
+
+    pub fn get_user_namespace(&self, user_id: Uuid) -> Result<Option<String>> {
+        if user_id.is_nil() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.user_cache.get(&user_id) {
+            return Ok(cached.namespace.clone());
+        }
+        let conn = self.db.lock().unwrap();
+        let row: Option<(String, Option<String>, String)> = conn
             .query_row(
-                "SELECT namespace FROM users WHERE id = ?",
+                "SELECT github_username, namespace, identity_source FROM users WHERE id = ?",
                 params![user_id.to_string()],
-                |row| row.get::<_, Option<String>>(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?
-            .flatten();
-        Ok(namespace)
+            .optional()?;
+        if let Some((username, namespace, identity_source)) = row {
+            self.user_cache.insert(
+                user_id,
+                CachedUser {
+                    username,
+                    namespace: namespace.clone(),
+                    identity_source,
+                    max_active_locks: None,
+                },
+            );
+            return Ok(namespace);
+        }
+        let agent_row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT fingerprint, namespace, claimed_by_user_id FROM agent_identities WHERE id = ?",
+                params![user_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((fingerprint, namespace, claimed_by)) = agent_row {
+            self.user_cache.insert(
+                user_id,
+                CachedUser {
+                    username: format!("agent-{fingerprint}"),
+                    namespace: Some(namespace.clone()),
+                    identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                    max_active_locks: if claimed_by.is_some() {
+                        None
+                    } else {
+                        Some(UNCLAIMED_AGENT_MAX_LOCKS)
+                    },
+                },
+            );
+            return Ok(Some(namespace));
+        }
+        Ok(None)
     }
 
     pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<String>> {
@@ -980,15 +1797,61 @@ impl AuthService {
             return Ok(Some("admin".to_string()));
         }
 
+        if let Ok(uuid) = Uuid::parse_str(user_id) {
+            if let Some(cached) = self.user_cache.get(&uuid) {
+                return Ok(Some(cached.username.clone()));
+            }
+        }
+
         let conn = self.db.lock().unwrap();
-        let username: Option<String> = conn
+        let row: Option<(String, Option<String>, String)> = conn
             .query_row(
-                "SELECT github_username FROM users WHERE id = ?",
+                "SELECT github_username, namespace, identity_source FROM users WHERE id = ?",
                 params![user_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        Ok(username)
+        if let Some((username, namespace, identity_source)) = row {
+            if let Ok(uuid) = Uuid::parse_str(user_id) {
+                self.user_cache.insert(
+                    uuid,
+                    CachedUser {
+                        username: username.clone(),
+                        namespace,
+                        identity_source,
+                        max_active_locks: None,
+                    },
+                );
+            }
+            return Ok(Some(username));
+        }
+        let agent_row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT fingerprint, namespace, claimed_by_user_id FROM agent_identities WHERE id = ?",
+                params![user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((fingerprint, namespace, claimed_by)) = agent_row {
+            let username = format!("agent-{fingerprint}");
+            if let Ok(uuid) = Uuid::parse_str(user_id) {
+                self.user_cache.insert(
+                    uuid,
+                    CachedUser {
+                        username: username.clone(),
+                        namespace: Some(namespace),
+                        identity_source: IDENTITY_SOURCE_AGENT.to_string(),
+                        max_active_locks: if claimed_by.is_some() {
+                            None
+                        } else {
+                            Some(UNCLAIMED_AGENT_MAX_LOCKS)
+                        },
+                    },
+                );
+            }
+            return Ok(Some(username));
+        }
+        Ok(None)
     }
 
     pub fn is_oauth_user(&self, user_id: Uuid, expected_username: &str) -> Result<bool> {
@@ -1140,12 +2003,11 @@ pub async fn rotate_token(
 
     let new_token = state.auth_service.rotate_token(current_token).await?;
 
-    let conn = state.auth_service.db.lock().unwrap();
-    let (github_username, namespace): (String, Option<String>) = conn.query_row(
-        "SELECT github_username, namespace FROM users WHERE id = ?",
-        params![user_id.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let github_username = state
+        .auth_service
+        .get_user_by_id(&user_id.to_string())?
+        .ok_or(AppError::Unauthorized)?;
+    let namespace = state.auth_service.get_user_namespace(user_id)?;
 
     Ok(no_store(
         Json(AuthTokenResponse {
@@ -1156,6 +2018,63 @@ pub async fn rotate_token(
         })
         .into_response(),
     ))
+}
+
+/// `POST /auth/agent` — Anonymous Ed25519 keypair namespace provisioning.
+/// Verifies proof-of-possession signature over `octostore-agent-v1:<public_key>:<timestamp_unix>`,
+/// provisions a scoped `agent-<fingerprint>` namespace + bearer token, and returns a 1-click Claim URL.
+pub async fn provision_agent(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Json(payload): Json<AgentProvisionRequest>,
+) -> Result<Response> {
+    let client_key = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| connect_info.map(|ci| ci.0.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+    state
+        .public_election_rate_limiter
+        .check(&client_key)
+        .map_err(|retry_after_seconds| AppError::RateLimited {
+            retry_after_seconds,
+        })?;
+
+    let (created_new, response) = state.auth_service.provision_agent_identity(&payload)?;
+    let status = if created_new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(no_store((status, Json(response)).into_response()))
+}
+
+/// `GET /auth/agent/claim/:code` — Preview an unclaimed agent namespace before claiming.
+pub async fn agent_claim_status(
+    Path(code): Path<String>,
+    State(state): State<crate::AppState>,
+) -> Result<Response> {
+    let status = state.auth_service.get_agent_claim_status(&code)?;
+    Ok(no_store(Json(status).into_response()))
+}
+
+/// `POST /auth/agent/claim` — Bind an anonymous agent namespace to an authenticated human account.
+pub async fn claim_agent(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentClaimRequest>,
+) -> Result<Response> {
+    let user_id = state.auth_service.authenticate(&headers)?;
+    let claimed = state
+        .auth_service
+        .claim_agent_identity(user_id, &payload.code)?;
+    Ok(no_store(Json(claimed).into_response()))
 }
 
 /// `POST /auth/register` — explicit loopback enrollment mode only.
@@ -1737,7 +2656,7 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(renamed.id, created.id);
-        assert_eq!(renamed.token, created.token);
+        assert_ne!(renamed.token, created.token);
         assert_eq!(renamed.github_username, "new-name");
 
         assert!(matches!(
@@ -1747,9 +2666,13 @@ mod tests {
             })),
             Err(AppError::Conflict(_))
         ));
+        assert!(matches!(
+            service.authenticate(&bearer_headers(&created.token)),
+            Err(AppError::Unauthorized)
+        ));
         assert_eq!(
             service
-                .authenticate(&bearer_headers(&created.token))
+                .authenticate(&bearer_headers(&renamed.token))
                 .unwrap(),
             created.id
         );
@@ -2087,5 +3010,223 @@ mod tests {
         assert!(restarted
             .authenticate(&bearer_headers("static-secret-123"))
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn tokens_are_hashed_at_rest_and_legacy_plaintext_migrates_on_startup() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut cfg = local_config();
+        cfg.database_url = tmp.path().to_str().unwrap().to_string();
+
+        let svc = make_service(cfg.clone());
+        let reg = svc
+            .register_local_user("hashuser", Some("ns1"))
+            .await
+            .unwrap();
+        let stored: String = svc
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT token FROM users WHERE id = ?",
+                params![reg.user_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored.starts_with("sha256:"),
+            "expected hashed token at rest"
+        );
+        assert_ne!(stored, reg.token);
+        // Sending the literal DB hash as a Bearer token must be rejected.
+        assert!(matches!(
+            svc.authenticate(&bearer_headers(&stored)),
+            Err(AppError::Unauthorized)
+        ));
+        assert_eq!(
+            svc.authenticate(&bearer_headers(&reg.token)).unwrap(),
+            reg.user_id
+        );
+
+        // Insert a legacy plaintext local user directly and verify startup migrates it.
+        let legacy_id = Uuid::new_v4();
+        svc.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO users (id, github_id, github_username, token, identity_source, created_at) \
+                 VALUES (?, ?, ?, ?, 'local', ?)",
+                params![
+                    legacy_id.to_string(),
+                    username_to_local_id("legacyplain") as i64,
+                    "legacyplain",
+                    "raw-legacy-secret",
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        drop(svc);
+
+        let restarted = make_service(cfg);
+        let migrated: String = restarted
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT token FROM users WHERE id = ?",
+                params![legacy_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(migrated.starts_with("sha256:"));
+        assert_eq!(
+            restarted
+                .authenticate(&bearer_headers("raw-legacy-secret"))
+                .unwrap(),
+            legacy_id
+        );
+        assert!(matches!(
+            restarted.authenticate(&bearer_headers(&migrated)),
+            Err(AppError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn invalid_bearer_attempts_are_rate_limited_per_client_ip() {
+        let svc = make_service(local_config());
+        let mut headers = bearer_headers("wrong-token");
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.42"));
+        for _ in 0..INVALID_AUTH_MAX_ATTEMPTS {
+            assert!(matches!(
+                svc.authenticate(&headers),
+                Err(AppError::Unauthorized)
+            ));
+        }
+        assert!(matches!(
+            svc.authenticate(&headers),
+            Err(AppError::RateLimited { .. })
+        ));
+        // A different IP is unaffected.
+        let mut other = bearer_headers("wrong-token");
+        other.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.99"));
+        assert!(matches!(
+            svc.authenticate(&other),
+            Err(AppError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ed25519_agent_provisioning_and_human_claim_lifecycle() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let svc = make_service(local_config());
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.public_key().as_ref());
+        let ts = Utc::now().timestamp();
+        let msg = format!("octostore-agent-v1:{pk_b64}:{ts}");
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.sign(msg.as_bytes()).as_ref());
+
+        // Bad signature rejected 401.
+        let bad_req = AgentProvisionRequest {
+            public_key: pk_b64.clone(),
+            timestamp_unix: ts,
+            signature: base64::engine::general_purpose::STANDARD.encode([0u8; 64]),
+            client: Some("claude-code".to_string()),
+        };
+        assert!(matches!(
+            svc.provision_agent_identity(&bad_req),
+            Err(AppError::Unauthorized)
+        ));
+
+        // Stale timestamp rejected 400.
+        let stale_ts = ts - 600;
+        let stale_msg = format!("octostore-agent-v1:{pk_b64}:{stale_ts}");
+        let stale_sig = base64::engine::general_purpose::STANDARD
+            .encode(keypair.sign(stale_msg.as_bytes()).as_ref());
+        assert!(matches!(
+            svc.provision_agent_identity(&AgentProvisionRequest {
+                public_key: pk_b64.clone(),
+                timestamp_unix: stale_ts,
+                signature: stale_sig,
+                client: None,
+            }),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Valid provision creates namespace + claim URL + 32-lock unclaimed cap.
+        let (created_new, first) = svc
+            .provision_agent_identity(&AgentProvisionRequest {
+                public_key: pk_b64.clone(),
+                timestamp_unix: ts,
+                signature: sig_b64.clone(),
+                client: Some("claude-code".to_string()),
+            })
+            .unwrap();
+        assert!(created_new);
+        assert!(first.namespace.starts_with("agent-"));
+        assert!(!first.claimed);
+        assert_eq!(first.max_active_locks, UNCLAIMED_AGENT_MAX_LOCKS);
+        assert_eq!(
+            svc.authenticate(&bearer_headers(&first.token)).unwrap(),
+            first.agent_id
+        );
+        assert_eq!(
+            svc.get_user_namespace(first.agent_id).unwrap().as_deref(),
+            Some(first.namespace.as_str())
+        );
+
+        // Idempotent re-auth rotates token and preserves namespace.
+        let (created_second, second) = svc
+            .provision_agent_identity(&AgentProvisionRequest {
+                public_key: pk_b64,
+                timestamp_unix: ts,
+                signature: sig_b64,
+                client: Some("claude-code".to_string()),
+            })
+            .unwrap();
+        assert!(!created_second);
+        assert_eq!(second.agent_id, first.agent_id);
+        assert_eq!(second.namespace, first.namespace);
+        assert_ne!(second.token, first.token);
+        assert!(svc.authenticate(&bearer_headers(&first.token)).is_err());
+        assert_eq!(
+            svc.authenticate(&bearer_headers(&second.token)).unwrap(),
+            second.agent_id
+        );
+
+        let claim_url = second.claim_url.expect("unclaimed agent gets claim_url");
+        let code = claim_url.split("#code=").nth(1).unwrap();
+        let preview = svc.get_agent_claim_status(code).unwrap();
+        assert_eq!(preview.namespace, second.namespace);
+        assert!(!preview.claimed);
+
+        // Agent cannot claim itself.
+        assert!(matches!(
+            svc.claim_agent_identity(second.agent_id, code),
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Human claims the namespace, lifting unclaimed cap and rotating token.
+        let human = svc.register_local_user("humanowner", None).await.unwrap();
+        let claimed = svc.claim_agent_identity(human.user_id, code).unwrap();
+        assert_eq!(claimed.namespace, second.namespace);
+        assert_eq!(claimed.claimed_by, "humanowner");
+        assert_ne!(claimed.token, second.token);
+        assert_eq!(svc.get_user_max_active_locks(second.agent_id, 100), 100);
+        assert_eq!(
+            svc.authenticate(&bearer_headers(&claimed.token)).unwrap(),
+            second.agent_id
+        );
+
+        // Second claim attempt is rejected.
+        assert!(matches!(
+            svc.claim_agent_identity(human.user_id, code),
+            Err(AppError::Conflict(_))
+        ));
     }
 }

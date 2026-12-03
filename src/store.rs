@@ -1,14 +1,15 @@
 use crate::{
     error::Result,
-    models::{Lock, LockAcl, LockEvent, LockEventType},
+    models::{Lock, LockAcl, LockEvent, LockEventType, SemaphoreSlot},
 };
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -17,6 +18,8 @@ use tokio::sync::broadcast;
 use tokio::time;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const ELECTION_LOCK_PREFIX: &str = "__election/";
 
 const DEFAULT_WATCH_CHANNEL_LIMIT: usize = 16_384;
 const COOLING_SENTINEL_METADATA_PREFIX: &str = "__octostore_cooling_v1:";
@@ -79,7 +82,75 @@ pub type DbConn = Arc<Mutex<Connection>>;
 pub fn configure_sqlite_connection(db: &DbConn) -> Result<()> {
     let conn = db.lock().unwrap();
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -16000i64)?;
     Ok(())
+}
+
+/// Creates an online, compacted SQLite backup using parameterized `VACUUM INTO`.
+/// Safe to run against a live WAL-mode database without blocking readers.
+pub fn backup_database(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    if !source.exists() {
+        anyhow::bail!("source database does not exist: {}", source.display());
+    }
+    if destination.exists() {
+        anyhow::bail!(
+            "backup destination already exists (refusing to overwrite): {}",
+            destination.display()
+        );
+    }
+    if let Some(parent) = destination.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let dest_str = destination.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "backup destination path is not valid UTF-8: {}",
+            destination.display()
+        )
+    })?;
+    let conn = Connection::open(source)?;
+    conn.pragma_update(None, "busy_timeout", 5000i64)?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct SemaphoreGroup {
+    max_holders: u32,
+    slots: Vec<SemaphoreSlot>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SemaphoreAcquireOutcome {
+    Acquired {
+        slot: SemaphoreSlot,
+        active_holders: usize,
+    },
+    Full {
+        holder_id: Uuid,
+        expires_at: DateTime<Utc>,
+        metadata: Option<String>,
+        max_holders: u32,
+        active_holders: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ClaimAnyOutcome {
+    Claimed(Lock),
+    AllHeld {
+        checked: usize,
+        earliest_available_at: Option<DateTime<Utc>>,
+    },
 }
 
 /// In-memory lock store backed by SQLite for durability.
@@ -90,10 +161,19 @@ pub fn configure_sqlite_connection(db: &DbConn) -> Result<()> {
 #[derive(Clone)]
 pub struct LockStore {
     locks: Arc<DashMap<String, Lock>>,
+    semaphores: Arc<DashMap<String, SemaphoreGroup>>,
     fencing_counter: Arc<AtomicU64>,
     db: DbConn,
     /// Serializes admission checks that depend on an active-lock count.
     admission_guard: Arc<Mutex<()>>,
+    /// Atomic active count for `__election/` locks (O(1) admission fast path).
+    election_lock_count: Arc<AtomicUsize>,
+    /// Atomic per-holder active lock counts (O(1) admission fast path).
+    holder_lock_counts: Arc<DashMap<Uuid, AtomicUsize>>,
+    /// Count of active locks tied to a session (tracks when session-aware scan is needed).
+    session_lock_count: Arc<AtomicUsize>,
+    /// In-memory cache of sticky lock ACLs loaded from SQLite.
+    acl_cache: Arc<DashMap<String, LockAcl>>,
     /// Strictly bounded registry of broadcast channels for lock status watchers.
     /// A mutex makes prune-and-admit atomic under concurrent high-cardinality churn.
     watch_channels: Arc<Mutex<HashMap<String, broadcast::Sender<LockEvent>>>>,
@@ -257,6 +337,27 @@ CREATE TABLE IF NOT EXISTS lock_acls (
             )?;
             conn.execute(
                 r#"
+CREATE TABLE IF NOT EXISTS semaphore_slots (
+    name TEXT NOT NULL,
+    lease_id TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    max_holders INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    metadata TEXT,
+    session_id TEXT,
+    ephemeral INTEGER NOT NULL DEFAULT 0
+)
+"#,
+                [],
+            )?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_semaphore_slots_name ON semaphore_slots(name)",
+                [],
+            )?;
+            conn.execute(
+                r#"
 CREATE TABLE IF NOT EXISTS fencing_counter (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     counter INTEGER NOT NULL DEFAULT 1
@@ -280,21 +381,28 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         // Create the store instance
         let store = Self {
             locks: Arc::new(DashMap::new()),
+            semaphores: Arc::new(DashMap::new()),
             fencing_counter: Arc::new(AtomicU64::new(
                 initial_fencing_token.max(persisted_fencing_token).max(1),
             )),
             db,
             admission_guard: Arc::new(Mutex::new(())),
+            election_lock_count: Arc::new(AtomicUsize::new(0)),
+            holder_lock_counts: Arc::new(DashMap::new()),
+            session_lock_count: Arc::new(AtomicUsize::new(0)),
+            acl_cache: Arc::new(DashMap::new()),
             watch_channels: Arc::new(Mutex::new(HashMap::new())),
             watch_channel_limit: watch_channel_limit.max(1),
             cooling_locks: Arc::new(DashMap::new()),
             webhook_store: Arc::new(OnceLock::new()),
         };
 
-        // Load existing unexpired locks from database
+        // Load existing unexpired locks, semaphores, and ACLs from database
         store.load_locks_from_database()?;
+        store.load_semaphores_from_database()?;
+        store.load_acls_from_database()?;
 
-        // Update fencing counter based on loaded locks
+        // Update fencing counter based on loaded locks and semaphore slots
         store.update_fencing_counter_from_locks()?;
 
         Ok(store)
@@ -398,6 +506,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                 }
             } else if lock.expires_at > now {
                 // Lock is still valid, load it into memory
+                self.record_lock_inserted(&lock);
                 self.locks.insert(lock.name.clone(), lock);
                 loaded_count += 1;
             } else {
@@ -457,6 +566,191 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         Ok(())
     }
 
+    fn record_lock_inserted(&self, lock: &Lock) {
+        if lock.name.starts_with(ELECTION_LOCK_PREFIX) {
+            self.election_lock_count.fetch_add(1, Ordering::Release);
+        }
+        if lock.session_id.is_some() {
+            self.session_lock_count.fetch_add(1, Ordering::Release);
+        }
+        self.holder_lock_counts
+            .entry(lock.holder_id)
+            .or_insert_with(|| AtomicUsize::new(0))
+            .fetch_add(1, Ordering::Release);
+    }
+
+    fn record_lock_removed(&self, lock: &Lock) {
+        if lock.name.starts_with(ELECTION_LOCK_PREFIX) {
+            let _ =
+                self.election_lock_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
+        }
+        if lock.session_id.is_some() {
+            let _ =
+                self.session_lock_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
+        }
+        if let Some(counter) = self.holder_lock_counts.get(&lock.holder_id) {
+            let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
+        }
+    }
+
+    fn record_slot_inserted(&self, slot: &SemaphoreSlot) {
+        if slot.session_id.is_some() {
+            self.session_lock_count.fetch_add(1, Ordering::Release);
+        }
+        self.holder_lock_counts
+            .entry(slot.holder_id)
+            .or_insert_with(|| AtomicUsize::new(0))
+            .fetch_add(1, Ordering::Release);
+    }
+
+    fn record_slot_removed(&self, slot: &SemaphoreSlot) {
+        if slot.session_id.is_some() {
+            let _ =
+                self.session_lock_count
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                        Some(c.saturating_sub(1))
+                    });
+        }
+        if let Some(counter) = self.holder_lock_counts.get(&slot.holder_id) {
+            let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
+        }
+    }
+
+    fn holder_active_estimate(&self, holder_id: Uuid) -> usize {
+        self.holder_lock_counts
+            .get(&holder_id)
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn load_semaphores_from_database(&self) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = db.prepare(
+            "SELECT name, lease_id, holder_id, fencing_token, max_holders, expires_at, acquired_at, metadata, session_id, ephemeral FROM semaphore_slots",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let lease_id_str: String = row.get(1)?;
+            let holder_id_str: String = row.get(2)?;
+            let expires_at_str: String = row.get(5)?;
+            let acquired_at_str: String = row.get(6)?;
+            let session_id_str: Option<String> = row.get(8)?;
+            let lease_id = Uuid::parse_str(&lease_id_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let holder_id = Uuid::parse_str(&holder_id_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let expires_at = DateTime::parse_from_rfc3339(&expires_at_str)
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+                .with_timezone(&Utc);
+            let acquired_at = DateTime::parse_from_rfc3339(&acquired_at_str)
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+                .with_timezone(&Utc);
+            let session_id = session_id_str
+                .map(|v| {
+                    Uuid::parse_str(&v).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            8,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                })
+                .transpose()?;
+            Ok(SemaphoreSlot {
+                name: row.get(0)?,
+                lease_id,
+                holder_id,
+                fencing_token: row.get::<_, i64>(3)? as u64,
+                max_holders: row.get::<_, i64>(4)? as u32,
+                expires_at,
+                acquired_at,
+                metadata: row.get(7)?,
+                session_id,
+                ephemeral: row.get::<_, i64>(9).unwrap_or(0) != 0,
+            })
+        })?;
+
+        let mut expired_leases = Vec::new();
+        for slot_res in rows {
+            let slot = slot_res?;
+            if slot.expires_at > now {
+                self.record_slot_inserted(&slot);
+                let max_holders = slot.max_holders;
+                let mut group =
+                    self.semaphores
+                        .entry(slot.name.clone())
+                        .or_insert_with(|| SemaphoreGroup {
+                            max_holders,
+                            slots: Vec::new(),
+                        });
+                group.slots.push(slot);
+            } else {
+                expired_leases.push(slot.lease_id.to_string());
+            }
+        }
+        drop(stmt);
+
+        if !expired_leases.is_empty() {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for lease_id in expired_leases {
+                tx.execute(
+                    "DELETE FROM semaphore_slots WHERE lease_id = ?",
+                    params![lease_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    fn load_acls_from_database(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare("SELECT name, acquire_acl FROM lock_acls")?;
+        let rows = stmt.query_map([], |row| {
+            let name: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((name, raw))
+        })?;
+        for row in rows {
+            let (name, raw) = row?;
+            let acl: LockAcl = serde_json::from_str(&raw)?;
+            self.acl_cache.insert(name, acl);
+        }
+        Ok(())
+    }
+
     fn update_fencing_counter_from_locks(&self) -> Result<()> {
         let mut max_fencing_token = 0u64;
 
@@ -464,6 +758,13 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
             let lock = entry.value();
             if lock.fencing_token > max_fencing_token {
                 max_fencing_token = lock.fencing_token;
+            }
+        }
+        for entry in self.semaphores.iter() {
+            for slot in &entry.value().slots {
+                if slot.fencing_token > max_fencing_token {
+                    max_fencing_token = slot.fencing_token;
+                }
             }
         }
 
@@ -482,44 +783,50 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         Ok(())
     }
 
-    fn next_fencing_token(&self) -> Result<u64> {
-        let token = self
-            .fencing_counter
+    fn reserve_fencing_token(&self) -> Result<u64> {
+        self.fencing_counter
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| {
                 crate::error::AppError::Internal(anyhow::anyhow!("fencing token space exhausted"))
-            })?;
-
-        // MAX prevents a slower concurrent acquisition from overwriting a
-        // newer persisted value. The stored counter is always the next term.
-        self.persist_fencing_counter(token + 1)?;
-        Ok(token)
+            })
     }
 
-    fn persist_fencing_counter(&self, counter: u64) -> Result<()> {
+    fn persist_fencing_counter_on_connection(conn: &Connection, counter: u64) -> Result<()> {
         let counter = i64::try_from(counter).map_err(|_| {
             crate::error::AppError::Internal(anyhow::anyhow!(
                 "fencing token exceeds SQLite integer range"
             ))
         })?;
-        let db = self.db.lock().unwrap();
-        db.execute(
+        conn.execute(
             "UPDATE fencing_counter SET counter = MAX(counter, ?) WHERE id = 1",
             params![counter],
         )?;
         Ok(())
     }
 
-    pub fn start_expiry_task(self) {
+    fn persist_fencing_counter(&self, counter: u64) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        Self::persist_fencing_counter_on_connection(&db, counter)
+    }
+
+    pub fn start_expiry_task(self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_secs(5));
             info!("Started lock expiry background task (5s interval)");
 
             loop {
-                interval.tick().await;
-                self.cleanup_expired_locks().await;
+                tokio::select! {
+                    _ = interval.tick() => {
+                        self.cleanup_expired_locks().await;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
         });
     }
@@ -569,6 +876,74 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         for lock_name in expired_locks {
             self.cleanup_expired_lock(&lock_name, &now);
         }
+
+        self.cleanup_expired_semaphores(&now);
+    }
+
+    fn cleanup_expired_semaphores(&self, now: &DateTime<Utc>) {
+        let candidate_names: Vec<String> = self
+            .semaphores
+            .iter()
+            .filter(|e| e.value().slots.iter().any(|s| s.expires_at <= *now))
+            .map(|e| e.key().clone())
+            .collect();
+
+        for name in candidate_names {
+            let mut expired_slots = Vec::new();
+            if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+                self.semaphores.entry(name.clone())
+            {
+                let group = entry.get_mut();
+                let to_delete: Vec<SemaphoreSlot> = group
+                    .slots
+                    .iter()
+                    .filter(|s| s.expires_at <= *now)
+                    .cloned()
+                    .collect();
+                if !to_delete.is_empty() {
+                    if let Err(err) = self.delete_semaphore_slots_from_db(&to_delete) {
+                        warn!(
+                            "Failed to delete expired semaphore slots for {}: {}",
+                            name, err
+                        );
+                        continue;
+                    }
+                    let deleted_ids: std::collections::HashSet<Uuid> =
+                        to_delete.iter().map(|s| s.lease_id).collect();
+                    group.slots.retain(|s| !deleted_ids.contains(&s.lease_id));
+                    for slot in &to_delete {
+                        self.record_slot_removed(slot);
+                    }
+                    expired_slots = to_delete;
+                    if group.slots.is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+            for slot in expired_slots {
+                self.broadcast_event(LockEvent {
+                    event: LockEventType::Expired,
+                    lock_name: name.clone(),
+                    lock: Some(Self::slot_as_lock(&slot)),
+                    timestamp: *now,
+                });
+            }
+        }
+    }
+
+    fn slot_as_lock(slot: &SemaphoreSlot) -> Lock {
+        Lock {
+            name: slot.name.clone(),
+            holder_id: slot.holder_id,
+            lease_id: slot.lease_id,
+            fencing_token: slot.fencing_token,
+            expires_at: slot.expires_at,
+            metadata: slot.metadata.clone(),
+            acquired_at: slot.acquired_at,
+            session_id: slot.session_id,
+            ephemeral: slot.ephemeral,
+            lock_delay_seconds: 0,
+        }
     }
 
     #[cfg(test)]
@@ -612,6 +987,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         // Publish cooling while the occupied lock-name guard is still held.
         // A waiting acquisition cannot observe vacancy before the delay exists.
         let lock = entry.remove();
+        self.record_lock_removed(&lock);
 
         debug!("Expired lock: {} (holder: {})", lock_name, lock.holder_id);
         self.broadcast_event(LockEvent {
@@ -744,25 +1120,50 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
     where
         F: Fn(&Lock) -> bool,
     {
-        let _admission = self.admission_guard.lock().unwrap();
-        let same_holder_renewal = self
-            .locks
-            .get(&name)
-            .is_some_and(|lock| lock.holder_id == holder_id && !lock.is_expired());
-
-        if !same_holder_renewal {
-            let active = self
+        let (outcome, pending_event) = {
+            let _admission = self.admission_guard.lock().unwrap();
+            let same_holder_renewal = self
                 .locks
-                .iter()
-                .filter(|entry| !entry.value().is_expired())
-                .filter(|entry| belongs_to_principal(entry.value()))
-                .count();
-            if active >= max_active {
-                return Err(crate::error::AppError::LockLimitExceeded);
-            }
-        }
+                .get(&name)
+                .is_some_and(|lock| lock.holder_id == holder_id && !lock.is_expired());
 
-        self.acquire_lock_outcome(name, holder_id, options)
+            if !same_holder_renewal {
+                let fast_path_ok = options.session_id.is_none()
+                    && self.session_lock_count.load(Ordering::Acquire) == 0
+                    && self.holder_active_estimate(holder_id) < max_active;
+                if !fast_path_ok {
+                    let active_locks = self
+                        .locks
+                        .iter()
+                        .filter(|entry| !entry.value().is_expired())
+                        .filter(|entry| belongs_to_principal(entry.value()))
+                        .count();
+                    let active_semaphores: usize = self
+                        .semaphores
+                        .iter()
+                        .map(|entry| {
+                            entry
+                                .value()
+                                .slots
+                                .iter()
+                                .filter(|slot| !slot.is_expired())
+                                .filter(|slot| belongs_to_principal(&Self::slot_as_lock(slot)))
+                                .count()
+                        })
+                        .sum();
+                    if active_locks + active_semaphores >= max_active {
+                        return Err(crate::error::AppError::LockLimitExceeded);
+                    }
+                }
+            }
+
+            self.acquire_lock_outcome_inner(name, holder_id, options)?
+        };
+
+        if let Some(event) = pending_event {
+            self.broadcast_event(event);
+        }
+        Ok(outcome)
     }
 
     fn acquire_lock_outcome(
@@ -771,6 +1172,19 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         holder_id: Uuid,
         options: AcquireLockOptions,
     ) -> Result<AcquireLockOutcome> {
+        let (outcome, pending_event) = self.acquire_lock_outcome_inner(name, holder_id, options)?;
+        if let Some(event) = pending_event {
+            self.broadcast_event(event);
+        }
+        Ok(outcome)
+    }
+
+    fn acquire_lock_outcome_inner(
+        &self,
+        name: String,
+        holder_id: Uuid,
+        options: AcquireLockOptions,
+    ) -> Result<(AcquireLockOutcome, Option<LockEvent>)> {
         let AcquireLockOptions {
             ttl_seconds,
             metadata,
@@ -780,21 +1194,33 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
             acl,
         } = options;
 
-        // Try to insert if not present, or update if held by same user
+        if self.has_active_semaphore(&name) {
+            return Err(crate::error::AppError::Conflict(
+                "Lock is currently active as a counting semaphore (specify matching max_holders)"
+                    .to_string(),
+            ));
+        }
+
+        // Try to insert if not present, or update if held by same user.
+        // Every branch drops the DashMap shard guard before returning the
+        // optional event so broadcast_event never runs while holding a shard lock.
         match self.locks.entry(name.clone()) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 let now = Utc::now();
                 if let Some((available_at, lock_delay_seconds)) =
                     self.check_cooling_at(&name, now)?
                 {
-                    return Ok(AcquireLockOutcome::Delayed {
-                        available_at,
-                        lock_delay_seconds,
-                    });
+                    return Ok((
+                        AcquireLockOutcome::Delayed {
+                            available_at,
+                            lock_delay_seconds,
+                        },
+                        None,
+                    ));
                 }
                 let expires_at = now + chrono::Duration::seconds(ttl_seconds as i64);
                 let lease_id = Uuid::new_v4();
-                let fencing_token = self.next_fencing_token()?;
+                let fencing_token = self.reserve_fencing_token()?;
                 let lock = Lock {
                     name: name.clone(),
                     holder_id,
@@ -807,18 +1233,17 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                     ephemeral,
                     lock_delay_seconds,
                 };
-                self.save_acquired_lock_to_database(&lock, acl.as_ref())?;
+                self.save_acquired_lock_to_database(&lock, acl.as_ref(), Some(fencing_token + 1))?;
+                self.record_lock_inserted(&lock);
                 entry.insert(lock.clone());
 
-                // Broadcast acquisition
-                self.broadcast_event(LockEvent {
+                let event = LockEvent {
                     event: LockEventType::Acquired,
-                    lock_name: name.clone(),
+                    lock_name: name,
                     lock: Some(lock.clone()),
                     timestamp: now,
-                });
-
-                Ok(AcquireLockOutcome::Acquired(lock))
+                };
+                Ok((AcquireLockOutcome::Acquired(lock), Some(event)))
             }
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 // ACL authorization happened before entering the store. Re-read
@@ -846,20 +1271,24 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                         self.cooling_locks
                             .insert(name.clone(), (available_at, expired_delay));
                         let expired_lock = entry.remove();
-                        self.broadcast_event(LockEvent {
+                        self.record_lock_removed(&expired_lock);
+                        let event = LockEvent {
                             event: LockEventType::Expired,
                             lock_name: name,
                             lock: Some(expired_lock),
                             timestamp: now,
-                        });
-                        return Ok(AcquireLockOutcome::Delayed {
-                            available_at,
-                            lock_delay_seconds: expired_delay,
-                        });
+                        };
+                        return Ok((
+                            AcquireLockOutcome::Delayed {
+                                available_at,
+                                lock_delay_seconds: expired_delay,
+                            },
+                            Some(event),
+                        ));
                     }
 
                     let lease_id = Uuid::new_v4();
-                    let fencing_token = self.next_fencing_token()?;
+                    let fencing_token = self.reserve_fencing_token()?;
                     let lock = Lock {
                         name: name.clone(),
                         holder_id,
@@ -872,18 +1301,23 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                         ephemeral,
                         lock_delay_seconds,
                     };
-                    self.save_acquired_lock_to_database(&lock, acl.as_ref())?;
-                    entry.insert(lock.clone());
+                    self.save_acquired_lock_to_database(
+                        &lock,
+                        acl.as_ref(),
+                        Some(fencing_token + 1),
+                    )?;
+                    let previous = entry.insert(lock.clone());
+                    drop(entry);
+                    self.record_lock_removed(&previous);
+                    self.record_lock_inserted(&lock);
 
-                    // Broadcast new acquisition
-                    self.broadcast_event(LockEvent {
+                    let event = LockEvent {
                         event: LockEventType::Acquired,
-                        lock_name: name.clone(),
+                        lock_name: name,
                         lock: Some(lock.clone()),
                         timestamp: now,
-                    });
-
-                    Ok(AcquireLockOutcome::Acquired(lock))
+                    };
+                    Ok((AcquireLockOutcome::Acquired(lock), Some(event)))
                 }
                 // Same-holder acquisition is an idempotent renewal: keep the
                 // lease identity and fencing term, never shorten its lifetime,
@@ -893,21 +1327,22 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                     if renewed_lock.expires_at < requested_expires_at {
                         renewed_lock.expires_at = requested_expires_at;
                     }
-                    self.save_acquired_lock_to_database(&renewed_lock, acl.as_ref())?;
+                    self.save_acquired_lock_to_database(&renewed_lock, acl.as_ref(), None)?;
                     entry.insert(renewed_lock.clone());
+                    drop(entry);
 
-                    self.broadcast_event(LockEvent {
+                    let event = LockEvent {
                         event: LockEventType::Renewed,
-                        lock_name: name.clone(),
+                        lock_name: name,
                         lock: Some(renewed_lock.clone()),
                         timestamp: now,
-                    });
-
-                    Ok(AcquireLockOutcome::Acquired(renewed_lock))
+                    };
+                    Ok((AcquireLockOutcome::Acquired(renewed_lock), Some(event)))
                 }
                 // Otherwise, lock is held by someone else
                 else {
-                    Ok(AcquireLockOutcome::Held(existing_lock.clone()))
+                    drop(entry);
+                    Ok((AcquireLockOutcome::Held(existing_lock), None))
                 }
             }
         }
@@ -925,25 +1360,39 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         max_active: usize,
     ) -> Result<AcquireLockOutcome> {
         debug_assert!(name.starts_with(prefix));
-        let _admission = self.admission_guard.lock().unwrap();
-        let target_is_active = self.locks.get(&name).is_some_and(|lock| !lock.is_expired());
+        let (outcome, pending_event) = {
+            let _admission = self.admission_guard.lock().unwrap();
+            let target_is_active = self.locks.get(&name).is_some_and(|lock| !lock.is_expired());
 
-        if !target_is_active {
-            let active = self
-                .locks
-                .iter()
-                .filter(|entry| entry.key().starts_with(prefix) && !entry.value().is_expired())
-                .count();
-            if active >= max_active {
-                return Err(crate::error::AppError::CapacityExceeded {
-                    details: "Public election capacity reached; retry later or self-host OctoStore"
-                        .to_string(),
-                    retry_after_seconds: 30,
-                });
+            if !target_is_active {
+                let fast_under_limit = prefix == ELECTION_LOCK_PREFIX
+                    && self.election_lock_count.load(Ordering::Acquire) < max_active;
+                if !fast_under_limit {
+                    let active = self
+                        .locks
+                        .iter()
+                        .filter(|entry| {
+                            entry.key().starts_with(prefix) && !entry.value().is_expired()
+                        })
+                        .count();
+                    if active >= max_active {
+                        return Err(crate::error::AppError::CapacityExceeded {
+                            details:
+                                "Public election capacity reached; retry later or self-host OctoStore"
+                                    .to_string(),
+                            retry_after_seconds: 30,
+                        });
+                    }
+                }
             }
-        }
 
-        self.acquire_lock_outcome(name, holder_id, options)
+            self.acquire_lock_outcome_inner(name, holder_id, options)?
+        };
+
+        if let Some(event) = pending_event {
+            self.broadcast_event(event);
+        }
+        Ok(outcome)
     }
 
     pub fn release_lock(&self, name: &str, lease_id: Uuid, holder_id: Uuid) -> Result<()> {
@@ -990,6 +1439,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                         .insert(name.to_string(), (available_at, delay));
                 }
                 let released_lock = entry.remove();
+                self.record_lock_removed(&released_lock);
 
                 // Broadcast release
                 self.broadcast_event(LockEvent {
@@ -1004,12 +1454,14 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 Err(crate::error::AppError::InvalidLeaseId)
             }
-            dashmap::mapref::entry::Entry::Vacant(_) => {
-                Err(crate::error::AppError::LeaseNotCurrent)
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                drop(vacant);
+                self.release_semaphore_slot(name, lease_id, holder_id, after_delete)
             }
         }
     }
 
+    #[allow(dead_code)]
     pub fn renew_lock(
         &self,
         name: &str,
@@ -1017,34 +1469,688 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         holder_id: Uuid,
         ttl_seconds: u32,
     ) -> Result<Lock> {
-        match self.locks.get_mut(name) {
+        self.renew_lock_with_metadata(name, lease_id, holder_id, ttl_seconds, None)
+    }
+
+    pub fn renew_lock_with_metadata(
+        &self,
+        name: &str,
+        lease_id: Uuid,
+        holder_id: Uuid,
+        ttl_seconds: u32,
+        metadata: Option<String>,
+    ) -> Result<Lock> {
+        let now = Utc::now();
+        let renewed = match self.locks.get_mut(name) {
             Some(mut lock) if lock.holder_id == holder_id && lock.lease_id == lease_id => {
-                let now = Utc::now();
                 if lock.expires_at <= now {
                     return Err(crate::error::AppError::LeaseNotCurrent);
                 }
                 let new_expires_at = now + chrono::Duration::seconds(ttl_seconds as i64);
                 let mut renewed_lock = lock.clone();
                 renewed_lock.expires_at = new_expires_at;
+                if let Some(new_meta) = metadata.as_ref() {
+                    renewed_lock.metadata = Some(new_meta.clone());
+                }
 
                 // Persist first so a successful response can never describe a
                 // renewal that would disappear after a process restart.
                 self.save_lock_to_database(&renewed_lock)?;
-                *lock = renewed_lock;
+                *lock = renewed_lock.clone();
+                drop(lock);
+                Some(renewed_lock)
+            }
+            Some(_) => return Err(crate::error::AppError::InvalidLeaseId),
+            None => None,
+        };
 
-                // Broadcast renewal
-                self.broadcast_event(LockEvent {
-                    event: LockEventType::Renewed,
-                    lock_name: name.to_string(),
-                    lock: Some(lock.clone()),
-                    timestamp: now,
+        if let Some(renewed_lock) = renewed {
+            self.broadcast_event(LockEvent {
+                event: LockEventType::Renewed,
+                lock_name: name.to_string(),
+                lock: Some(renewed_lock.clone()),
+                timestamp: now,
+            });
+            return Ok(renewed_lock);
+        }
+
+        self.renew_semaphore_slot(name, lease_id, holder_id, ttl_seconds, metadata)
+    }
+
+    /// Atomically hands off an active mutex lease to `target_holder_id`,
+    /// issuing a fresh `lease_id` and incremented `fencing_token` in a single
+    /// SQLite `BEGIN IMMEDIATE` transaction while invalidating the old lease.
+    pub fn handoff_lock(
+        &self,
+        name: &str,
+        lease_id: Uuid,
+        caller_id: Uuid,
+        target_holder_id: Uuid,
+        ttl_seconds: Option<u32>,
+        metadata: Option<String>,
+    ) -> Result<Lock> {
+        let now = Utc::now();
+        let updated = match self.locks.entry(name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let current = entry.get();
+                if current.holder_id != caller_id || current.lease_id != lease_id {
+                    return Err(crate::error::AppError::InvalidLeaseId);
+                }
+                if current.expires_at <= now {
+                    return Err(crate::error::AppError::LeaseNotCurrent);
+                }
+                let new_fencing_token = self.reserve_fencing_token()?;
+                let new_lease_id = Uuid::new_v4();
+                let new_expires_at = match ttl_seconds {
+                    Some(ttl) => now + chrono::Duration::seconds(ttl as i64),
+                    None => current.expires_at,
+                };
+                let mut handed_off = current.clone();
+                handed_off.holder_id = target_holder_id;
+                handed_off.lease_id = new_lease_id;
+                handed_off.fencing_token = new_fencing_token;
+                handed_off.expires_at = new_expires_at;
+                handed_off.acquired_at = now;
+                if metadata.is_some() {
+                    handed_off.metadata = metadata;
+                }
+                // If handing off to a different principal, detach any ephemeral
+                // session belonging to the previous holder.
+                if target_holder_id != caller_id {
+                    handed_off.session_id = None;
+                    handed_off.ephemeral = false;
+                }
+
+                {
+                    let mut db = self.db.lock().unwrap();
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    Self::persist_fencing_counter_on_connection(&tx, new_fencing_token + 1)?;
+                    Self::save_lock_on_connection(&tx, &handed_off)?;
+                    tx.commit()?;
+                }
+
+                let previous = entry.insert(handed_off.clone());
+                drop(entry);
+                if previous.holder_id != handed_off.holder_id
+                    || previous.session_id != handed_off.session_id
+                {
+                    self.record_lock_removed(&previous);
+                    self.record_lock_inserted(&handed_off);
+                }
+                handed_off
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => {
+                return Err(crate::error::AppError::LeaseNotCurrent);
+            }
+        };
+
+        self.broadcast_event(LockEvent {
+            event: LockEventType::Renewed,
+            lock_name: name.to_string(),
+            lock: Some(updated.clone()),
+            timestamp: now,
+        });
+        Ok(updated)
+    }
+
+    /// Scans `names` in order and atomically acquires the first available
+    /// (free or expired, non-cooling) lock while enforcing `max_active`.
+    pub fn claim_any_lock_with_principal_limit<F>(
+        &self,
+        names: &[String],
+        holder_id: Uuid,
+        options: AcquireLockOptions,
+        max_active: usize,
+        belongs_to_principal: F,
+    ) -> Result<ClaimAnyOutcome>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (outcome, pending_event) = {
+            let _admission = self.admission_guard.lock().unwrap();
+
+            let fast_path_ok = options.session_id.is_none()
+                && self.session_lock_count.load(Ordering::Acquire) == 0
+                && self.holder_active_estimate(holder_id) < max_active;
+            if !fast_path_ok {
+                let active_locks = self
+                    .locks
+                    .iter()
+                    .filter(|entry| !entry.value().is_expired())
+                    .filter(|entry| belongs_to_principal(entry.value()))
+                    .count();
+                let active_semaphores: usize = self
+                    .semaphores
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .value()
+                            .slots
+                            .iter()
+                            .filter(|slot| !slot.is_expired())
+                            .filter(|slot| belongs_to_principal(&Self::slot_as_lock(slot)))
+                            .count()
+                    })
+                    .sum();
+                if active_locks + active_semaphores >= max_active {
+                    return Err(crate::error::AppError::LockLimitExceeded);
+                }
+            }
+
+            let now = Utc::now();
+            let mut earliest: Option<DateTime<Utc>> = None;
+            let mut claimed: Option<(Lock, LockEvent)> = None;
+
+            for candidate in names {
+                if let Some(sem_expires) = self.earliest_active_semaphore_expiry(candidate, now) {
+                    earliest = Some(earliest.map_or(sem_expires, |e| e.min(sem_expires)));
+                    continue;
+                }
+                match self.locks.entry(candidate.clone()) {
+                    dashmap::mapref::entry::Entry::Vacant(entry) => {
+                        if let Some((available_at, _)) = self.check_cooling_at(candidate, now)? {
+                            earliest = Some(earliest.map_or(available_at, |e| e.min(available_at)));
+                            continue;
+                        }
+                        let expires_at =
+                            now + chrono::Duration::seconds(options.ttl_seconds as i64);
+                        let lease_id = Uuid::new_v4();
+                        let fencing_token = self.reserve_fencing_token()?;
+                        let lock = Lock {
+                            name: candidate.clone(),
+                            holder_id,
+                            lease_id,
+                            fencing_token,
+                            expires_at,
+                            metadata: options.metadata.clone(),
+                            acquired_at: now,
+                            session_id: options.session_id,
+                            ephemeral: options.ephemeral,
+                            lock_delay_seconds: options.lock_delay_seconds,
+                        };
+                        self.save_acquired_lock_to_database(&lock, None, Some(fencing_token + 1))?;
+                        self.record_lock_inserted(&lock);
+                        entry.insert(lock.clone());
+                        let event = LockEvent {
+                            event: LockEventType::Acquired,
+                            lock_name: candidate.clone(),
+                            lock: Some(lock.clone()),
+                            timestamp: now,
+                        };
+                        claimed = Some((lock, event));
+                        break;
+                    }
+                    dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                        let existing = entry.get().clone();
+                        if existing.expires_at > now {
+                            earliest = Some(
+                                earliest
+                                    .map_or(existing.expires_at, |e| e.min(existing.expires_at)),
+                            );
+                            continue;
+                        }
+                        if existing.lock_delay_seconds > 0 {
+                            let available_at =
+                                now + chrono::Duration::seconds(existing.lock_delay_seconds as i64);
+                            self.delete_lock_and_set_cooling(
+                                &existing,
+                                Some((available_at, existing.lock_delay_seconds)),
+                            )?;
+                            self.cooling_locks.insert(
+                                candidate.clone(),
+                                (available_at, existing.lock_delay_seconds),
+                            );
+                            let expired_lock = entry.remove();
+                            self.record_lock_removed(&expired_lock);
+                            earliest = Some(earliest.map_or(available_at, |e| e.min(available_at)));
+                            continue;
+                        }
+
+                        let expires_at =
+                            now + chrono::Duration::seconds(options.ttl_seconds as i64);
+                        let lease_id = Uuid::new_v4();
+                        let fencing_token = self.reserve_fencing_token()?;
+                        let lock = Lock {
+                            name: candidate.clone(),
+                            holder_id,
+                            lease_id,
+                            fencing_token,
+                            expires_at,
+                            metadata: options.metadata.clone(),
+                            acquired_at: now,
+                            session_id: options.session_id,
+                            ephemeral: options.ephemeral,
+                            lock_delay_seconds: options.lock_delay_seconds,
+                        };
+                        self.save_acquired_lock_to_database(&lock, None, Some(fencing_token + 1))?;
+                        let previous = entry.insert(lock.clone());
+                        drop(entry);
+                        self.record_lock_removed(&previous);
+                        self.record_lock_inserted(&lock);
+                        let event = LockEvent {
+                            event: LockEventType::Acquired,
+                            lock_name: candidate.clone(),
+                            lock: Some(lock.clone()),
+                            timestamp: now,
+                        };
+                        claimed = Some((lock, event));
+                        break;
+                    }
+                }
+            }
+
+            match claimed {
+                Some((lock, event)) => (ClaimAnyOutcome::Claimed(lock), Some(event)),
+                None => (
+                    ClaimAnyOutcome::AllHeld {
+                        checked: names.len(),
+                        earliest_available_at: earliest,
+                    },
+                    None,
+                ),
+            }
+        };
+
+        if let Some(event) = pending_event {
+            self.broadcast_event(event);
+        }
+        Ok(outcome)
+    }
+
+    fn has_active_semaphore(&self, name: &str) -> bool {
+        let now = Utc::now();
+        self.semaphores
+            .get(name)
+            .is_some_and(|g| g.slots.iter().any(|s| s.expires_at > now))
+    }
+
+    fn earliest_active_semaphore_expiry(
+        &self,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        self.semaphores.get(name).and_then(|g| {
+            g.slots
+                .iter()
+                .filter(|s| s.expires_at > now)
+                .map(|s| s.expires_at)
+                .min()
+        })
+    }
+
+    pub fn get_semaphore_status(&self, name: &str) -> Option<(u32, usize, SemaphoreSlot)> {
+        let now = Utc::now();
+        let group = self.semaphores.get(name)?;
+        let active: Vec<&SemaphoreSlot> =
+            group.slots.iter().filter(|s| s.expires_at > now).collect();
+        if active.is_empty() {
+            return None;
+        }
+        let max_token = active.iter().map(|s| s.fencing_token).max().unwrap_or(0);
+        let earliest = active.iter().min_by_key(|s| s.expires_at).copied()?.clone();
+        let mut summary = earliest;
+        summary.fencing_token = max_token;
+        Some((group.max_holders, active.len(), summary))
+    }
+
+    pub fn get_semaphore_slot(&self, name: &str, lease_id: Uuid) -> Option<SemaphoreSlot> {
+        let group = self.semaphores.get(name)?;
+        group.slots.iter().find(|s| s.lease_id == lease_id).cloned()
+    }
+
+    pub fn acquire_semaphore_with_principal_limit<F>(
+        &self,
+        name: String,
+        holder_id: Uuid,
+        max_holders: u32,
+        options: AcquireLockOptions,
+        max_active: usize,
+        belongs_to_principal: F,
+    ) -> Result<SemaphoreAcquireOutcome>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (outcome, pending_event) = {
+            let _admission = self.admission_guard.lock().unwrap();
+            let now = Utc::now();
+
+            // Mutual exclusion with active mutex or cooling tombstone.
+            if self
+                .locks
+                .get(&name)
+                .is_some_and(|lock| lock.expires_at > now)
+            {
+                return Err(crate::error::AppError::Conflict(
+                    "Lock is currently held as an exclusive mutex".to_string(),
+                ));
+            }
+            if self.check_cooling_at(&name, now)?.is_some() {
+                return Err(crate::error::AppError::Conflict(
+                    "Lock is currently in release cooldown".to_string(),
+                ));
+            }
+
+            let fast_path_ok = options.session_id.is_none()
+                && self.session_lock_count.load(Ordering::Acquire) == 0
+                && self.holder_active_estimate(holder_id) < max_active;
+            if !fast_path_ok {
+                let active_locks = self
+                    .locks
+                    .iter()
+                    .filter(|entry| !entry.value().is_expired())
+                    .filter(|entry| belongs_to_principal(entry.value()))
+                    .count();
+                let active_semaphores: usize = self
+                    .semaphores
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .value()
+                            .slots
+                            .iter()
+                            .filter(|slot| !slot.is_expired())
+                            .filter(|slot| belongs_to_principal(&Self::slot_as_lock(slot)))
+                            .count()
+                    })
+                    .sum();
+                if active_locks + active_semaphores >= max_active {
+                    return Err(crate::error::AppError::LockLimitExceeded);
+                }
+            }
+
+            let mut entry = self
+                .semaphores
+                .entry(name.clone())
+                .or_insert_with(|| SemaphoreGroup {
+                    max_holders,
+                    slots: Vec::new(),
                 });
 
-                Ok(lock.clone())
+            // Prune expired slots in this group first.
+            let expired: Vec<SemaphoreSlot> = entry
+                .slots
+                .iter()
+                .filter(|s| s.expires_at <= now)
+                .cloned()
+                .collect();
+            if !expired.is_empty() {
+                self.delete_semaphore_slots_from_db(&expired)?;
+                let expired_ids: std::collections::HashSet<Uuid> =
+                    expired.iter().map(|s| s.lease_id).collect();
+                entry.slots.retain(|s| !expired_ids.contains(&s.lease_id));
+                for s in &expired {
+                    self.record_slot_removed(s);
+                }
             }
-            Some(_) => Err(crate::error::AppError::InvalidLeaseId),
-            None => Err(crate::error::AppError::LeaseNotCurrent),
+
+            if entry.slots.is_empty() {
+                entry.max_holders = max_holders;
+            } else if entry.max_holders != max_holders {
+                return Err(crate::error::AppError::Conflict(format!(
+                    "Semaphore already active with max_holders={} (requested {})",
+                    entry.max_holders, max_holders
+                )));
+            }
+
+            if entry.slots.len() >= entry.max_holders as usize {
+                let earliest = entry
+                    .slots
+                    .iter()
+                    .min_by_key(|s| s.expires_at)
+                    .expect("non-empty semaphore slots")
+                    .clone();
+                let active_holders = entry.slots.len();
+                let group_max = entry.max_holders;
+                drop(entry);
+                (
+                    SemaphoreAcquireOutcome::Full {
+                        holder_id: earliest.holder_id,
+                        expires_at: earliest.expires_at,
+                        metadata: earliest.metadata,
+                        max_holders: group_max,
+                        active_holders,
+                    },
+                    None,
+                )
+            } else {
+                let fencing_token = self.reserve_fencing_token()?;
+                let slot = SemaphoreSlot {
+                    name: name.clone(),
+                    lease_id: Uuid::new_v4(),
+                    holder_id,
+                    fencing_token,
+                    max_holders,
+                    expires_at: now + chrono::Duration::seconds(options.ttl_seconds as i64),
+                    acquired_at: now,
+                    metadata: options.metadata,
+                    session_id: options.session_id,
+                    ephemeral: options.ephemeral,
+                };
+                self.save_semaphore_slot_to_db(&slot, Some(fencing_token + 1))?;
+                self.record_slot_inserted(&slot);
+                entry.slots.push(slot.clone());
+                let active_holders = entry.slots.len();
+                drop(entry);
+                let event = LockEvent {
+                    event: LockEventType::Acquired,
+                    lock_name: name,
+                    lock: Some(Self::slot_as_lock(&slot)),
+                    timestamp: now,
+                };
+                (
+                    SemaphoreAcquireOutcome::Acquired {
+                        slot,
+                        active_holders,
+                    },
+                    Some(event),
+                )
+            }
+        };
+
+        if let Some(event) = pending_event {
+            self.broadcast_event(event);
         }
+        Ok(outcome)
+    }
+
+    fn release_semaphore_slot<F>(
+        &self,
+        name: &str,
+        lease_id: Uuid,
+        holder_id: Uuid,
+        after_delete: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(),
+    {
+        let now = Utc::now();
+        let released = match self.semaphores.entry(name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let Some(idx) = entry
+                    .get()
+                    .slots
+                    .iter()
+                    .position(|s| s.lease_id == lease_id)
+                else {
+                    return Err(crate::error::AppError::InvalidLeaseId);
+                };
+                if entry.get().slots[idx].holder_id != holder_id {
+                    return Err(crate::error::AppError::InvalidLeaseId);
+                }
+                if entry.get().slots[idx].expires_at <= now {
+                    return Err(crate::error::AppError::LeaseNotCurrent);
+                }
+                let slot = entry.get().slots[idx].clone();
+                self.delete_semaphore_slots_from_db(std::slice::from_ref(&slot))?;
+                after_delete();
+                entry.get_mut().slots.remove(idx);
+                self.record_slot_removed(&slot);
+                if entry.get().slots.is_empty() {
+                    entry.remove();
+                } else {
+                    drop(entry);
+                }
+                slot
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => {
+                return Err(crate::error::AppError::LeaseNotCurrent);
+            }
+        };
+
+        self.broadcast_event(LockEvent {
+            event: LockEventType::Released,
+            lock_name: name.to_string(),
+            lock: Some(Self::slot_as_lock(&released)),
+            timestamp: now,
+        });
+        Ok(())
+    }
+
+    fn renew_semaphore_slot(
+        &self,
+        name: &str,
+        lease_id: Uuid,
+        holder_id: Uuid,
+        ttl_seconds: u32,
+        metadata: Option<String>,
+    ) -> Result<Lock> {
+        let now = Utc::now();
+        let updated = match self.semaphores.get_mut(name) {
+            Some(mut group) => {
+                let Some(slot) = group.slots.iter_mut().find(|s| s.lease_id == lease_id) else {
+                    return Err(crate::error::AppError::InvalidLeaseId);
+                };
+                if slot.holder_id != holder_id {
+                    return Err(crate::error::AppError::InvalidLeaseId);
+                }
+                if slot.expires_at <= now {
+                    return Err(crate::error::AppError::LeaseNotCurrent);
+                }
+                let mut next = slot.clone();
+                next.expires_at = now + chrono::Duration::seconds(ttl_seconds as i64);
+                if metadata.is_some() {
+                    next.metadata = metadata;
+                }
+                self.save_semaphore_slot_to_db(&next, None)?;
+                *slot = next.clone();
+                drop(group);
+                Self::slot_as_lock(&next)
+            }
+            None => return Err(crate::error::AppError::LeaseNotCurrent),
+        };
+
+        self.broadcast_event(LockEvent {
+            event: LockEventType::Renewed,
+            lock_name: name.to_string(),
+            lock: Some(updated.clone()),
+            timestamp: now,
+        });
+        Ok(updated)
+    }
+
+    fn save_semaphore_slot_to_db(
+        &self,
+        slot: &SemaphoreSlot,
+        next_fencing_counter: Option<u64>,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(counter) = next_fencing_counter {
+            Self::persist_fencing_counter_on_connection(&tx, counter)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO semaphore_slots (name, lease_id, holder_id, fencing_token, max_holders, expires_at, acquired_at, metadata, session_id, ephemeral) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                slot.name,
+                slot.lease_id.to_string(),
+                slot.holder_id.to_string(),
+                slot.fencing_token as i64,
+                slot.max_holders as i64,
+                slot.expires_at.to_rfc3339(),
+                slot.acquired_at.to_rfc3339(),
+                slot.metadata,
+                slot.session_id.map(|s| s.to_string()),
+                slot.ephemeral as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_semaphore_slots_from_db(&self, slots: &[SemaphoreSlot]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for slot in slots {
+            tx.execute(
+                "DELETE FROM semaphore_slots WHERE lease_id = ?",
+                params![slot.lease_id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub async fn acquire_lock_with_prefix_limit_async(
+        &self,
+        name: String,
+        holder_id: Uuid,
+        options: AcquireLockOptions,
+        prefix: String,
+        max_active: usize,
+    ) -> Result<AcquireLockOutcome> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.acquire_lock_with_prefix_limit(name, holder_id, options, &prefix, max_active)
+        })
+        .await
+        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!(e)))?
+    }
+
+    pub async fn renew_lock_with_metadata_async(
+        &self,
+        name: String,
+        lease_id: Uuid,
+        holder_id: Uuid,
+        ttl_seconds: u32,
+        metadata: Option<String>,
+    ) -> Result<Lock> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.renew_lock_with_metadata(&name, lease_id, holder_id, ttl_seconds, metadata)
+        })
+        .await
+        .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!(e)))?
+    }
+
+    pub async fn release_lock_async(
+        &self,
+        name: String,
+        lease_id: Uuid,
+        holder_id: Uuid,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.release_lock(&name, lease_id, holder_id))
+            .await
+            .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!(e)))?
+    }
+
+    pub async fn set_lock_acl_async(&self, name: String, acl: LockAcl) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.set_lock_acl(&name, &acl))
+            .await
+            .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!(e)))?
+    }
+
+    pub async fn set_lock_acl_for_instance_async(
+        &self,
+        name: String,
+        expected: Lock,
+        acl: LockAcl,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.set_lock_acl_for_instance(&name, &expected, &acl))
+            .await
+            .map_err(|e| crate::error::AppError::Internal(anyhow::anyhow!(e)))?
     }
 
     pub fn get_lock(&self, name: &str) -> Option<Lock> {
@@ -1052,8 +2158,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
     }
 
     pub fn get_lock_acl(&self, name: &str) -> Result<Option<crate::models::LockAcl>> {
-        let conn = self.db.lock().unwrap();
-        Self::get_lock_acl_from_connection(&conn, name)
+        Ok(self.acl_cache.get(name).map(|entry| entry.value().clone()))
     }
 
     pub fn set_lock_acl(&self, name: &str, acl: &crate::models::LockAcl) -> Result<()> {
@@ -1265,6 +2370,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                     .insert(snapshot.name.clone(), (available_at, delay));
             }
             let lock = entry.remove();
+            self.record_lock_removed(&lock);
             debug!(
                 "Released lock {} (session {} expired)",
                 snapshot.name, session_id
@@ -1275,6 +2381,59 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
                 lock: Some(lock),
                 timestamp: Utc::now(),
             });
+        }
+
+        // Also release ephemeral semaphore slots bound to this session.
+        let sem_names: Vec<String> = self
+            .semaphores
+            .iter()
+            .filter(|e| {
+                e.value()
+                    .slots
+                    .iter()
+                    .any(|s| s.session_id == Some(session_id) && s.ephemeral)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for sem_name in sem_names {
+            let mut released_slots = Vec::new();
+            if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+                self.semaphores.entry(sem_name.clone())
+            {
+                let matching: Vec<SemaphoreSlot> = entry
+                    .get()
+                    .slots
+                    .iter()
+                    .filter(|s| s.session_id == Some(session_id) && s.ephemeral)
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    if let Err(error) = self.delete_semaphore_slots_from_db(&matching) {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                        continue;
+                    }
+                    let ids: std::collections::HashSet<Uuid> =
+                        matching.iter().map(|s| s.lease_id).collect();
+                    entry.get_mut().slots.retain(|s| !ids.contains(&s.lease_id));
+                    for s in &matching {
+                        self.record_slot_removed(s);
+                    }
+                    released_slots = matching;
+                    if entry.get().slots.is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+            for slot in released_slots {
+                self.broadcast_event(LockEvent {
+                    event: LockEventType::Released,
+                    lock_name: sem_name.clone(),
+                    lock: Some(Self::slot_as_lock(&slot)),
+                    timestamp: Utc::now(),
+                });
+            }
         }
 
         match first_error {
@@ -1401,19 +2560,28 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
         &self,
         lock: &Lock,
         acl: Option<&AcquireLockAclContext>,
+        next_fencing_counter: Option<u64>,
     ) -> Result<()> {
         let mut db = self.db.lock().unwrap();
-        let transaction = db.transaction()?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let first_acl =
             Self::validate_acquisition_acl_on_connection(&transaction, &lock.name, acl)?;
+        if let Some(counter) = next_fencing_counter {
+            Self::persist_fencing_counter_on_connection(&transaction, counter)?;
+        }
         Self::save_lock_on_connection(&transaction, lock)?;
-        if let Some(acl_json) = first_acl {
+        if let Some(acl_json) = &first_acl {
             transaction.execute(
                 "INSERT INTO lock_acls (name, acquire_acl) VALUES (?, ?)",
                 params![lock.name, acl_json],
             )?;
         }
         transaction.commit()?;
+        if first_acl.is_some() {
+            if let Some(requested) = acl.and_then(|ctx| ctx.requested.clone()) {
+                self.acl_cache.insert(lock.name.clone(), requested);
+            }
+        }
         Ok(())
     }
 
@@ -1423,6 +2591,7 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
             "INSERT OR REPLACE INTO lock_acls (name, acquire_acl) VALUES (?, ?)",
             params![name, serde_json::to_string(acl)?],
         )?;
+        self.acl_cache.insert(name.to_string(), acl.clone());
         Ok(())
     }
 
@@ -3094,5 +4263,93 @@ mod tests {
             prop_assert!(token_2 > token_1,
                 "second fencing token {} must exceed first {}", token_2, token_1);
         }
+    }
+
+    #[test]
+    fn sqlite_pragmas_acl_cache_and_atomic_election_counter() {
+        let (store, _temp_file) = create_test_store();
+        {
+            let conn = store.db.lock().unwrap();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync_mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            assert_eq!(sync_mode, 1); // NORMAL
+            assert_eq!(busy_timeout, 5000);
+        }
+
+        // ACL cache serves set ACLs without SQLite hits.
+        let acl = LockAcl {
+            acquire: vec!["user:alice".to_string()],
+        };
+        assert_eq!(store.get_lock_acl("cached.lock").unwrap(), None);
+        store.set_lock_acl("cached.lock", &acl).unwrap();
+        assert_eq!(store.get_lock_acl("cached.lock").unwrap(), Some(acl));
+
+        // Atomic election counter tracks acquire and release accurately.
+        assert_eq!(store.election_lock_count.load(Ordering::Acquire), 0);
+        let holder = Uuid::new_v4();
+        let outcome = store
+            .acquire_lock_with_prefix_limit(
+                "__election/room-1".to_string(),
+                holder,
+                AcquireLockOptions::new(60),
+                ELECTION_LOCK_PREFIX,
+                10,
+            )
+            .unwrap();
+        let AcquireLockOutcome::Acquired(lock) = outcome else {
+            panic!("expected acquired election lock");
+        };
+        assert_eq!(store.election_lock_count.load(Ordering::Acquire), 1);
+        store
+            .release_lock("__election/room-1", lock.lease_id, holder)
+            .unwrap();
+        assert_eq!(store.election_lock_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn backup_database_creates_readable_snapshot_and_refuses_overwrite() {
+        let (store, temp_file) = create_test_store();
+        let user = Uuid::new_v4();
+        store
+            .acquire_lock(
+                "backup.test".to_string(),
+                user,
+                AcquireLockOptions::new(120),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("nested").join("snapshot.db");
+        backup_database(temp_file.path(), &dest).unwrap();
+        assert!(dest.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Backup contains the live lock row and is readable independently.
+        let backup_conn = Connection::open(&dest).unwrap();
+        let count: i64 = backup_conn
+            .query_row(
+                "SELECT COUNT(*) FROM locks WHERE name = 'backup.test'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Refuses to overwrite an existing destination file.
+        assert!(backup_database(temp_file.path(), &dest).is_err());
     }
 }

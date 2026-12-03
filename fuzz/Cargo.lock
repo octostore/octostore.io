@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "octostore"
-version = "0.14.5"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1050,6 +1050,7 @@ dependencies = [
  "libc",
  "rand",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

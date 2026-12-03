@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use chrono::{Duration, Utc};
 use octostore::models::{
-    AcquireLockResponse, CreateSessionResponse, CreateWebhookRequest, LockEventType, LockWatchEvent,
+    AcquireLockResponse, AgentClaimResponse, AgentClaimStatusResponse, AgentProvisionResponse,
+    ClaimAnyLockResponse, CreateSessionResponse, CreateWebhookRequest, HandoffLockResponse,
+    LockEventType, LockWatchEvent,
 };
 use octostore::webhooks::WebhookStore;
 use serde::Serialize;
@@ -47,6 +49,8 @@ fn representative_rust_responses_match_openapi_required_fields() {
         expires_at: Utc::now() + Duration::seconds(30),
         renew_after_ms: 15_000,
         metadata: None,
+        max_holders: None,
+        active_holders: None,
     };
     assert_eq!(
         serialized_fields(&acquired),
@@ -61,6 +65,73 @@ fn representative_rust_responses_match_openapi_required_fields() {
     assert_eq!(
         serialized_fields(&session),
         required_fields(&document, "CreateSessionResponse")
+    );
+
+    let agent_prov = AgentProvisionResponse {
+        agent_id: Uuid::new_v4(),
+        namespace: "agent-0123456789abcdef".to_string(),
+        token: "tok".to_string(),
+        fingerprint: "0123456789abcdef".to_string(),
+        claimed: false,
+        claim_url: None,
+        claim_expires_at: None,
+        max_active_locks: 5,
+    };
+    assert_eq!(
+        serialized_fields(&agent_prov),
+        required_fields(&document, "AgentProvisionResponse")
+    );
+
+    let claim_status = AgentClaimStatusResponse {
+        namespace: "agent-0123456789abcdef".to_string(),
+        fingerprint: "0123456789abcdef".to_string(),
+        client_name: "codex-cli".to_string(),
+        claimed: false,
+        expires_at: Utc::now() + Duration::hours(24),
+    };
+    assert_eq!(
+        serialized_fields(&claim_status),
+        required_fields(&document, "AgentClaimStatusResponse")
+    );
+
+    let claim_resp = AgentClaimResponse {
+        agent_id: Uuid::new_v4(),
+        namespace: "agent-0123456789abcdef".to_string(),
+        fingerprint: "0123456789abcdef".to_string(),
+        claimed_by: "octocat".to_string(),
+        claimed_at: Utc::now(),
+        token: "rotated".to_string(),
+    };
+    assert_eq!(
+        serialized_fields(&claim_resp),
+        required_fields(&document, "AgentClaimResponse")
+    );
+
+    let handoff = HandoffLockResponse {
+        name: "jobs/import".to_string(),
+        lease_id: Uuid::new_v4(),
+        fencing_token: 8,
+        holder_id: Uuid::new_v4(),
+        expires_at: Utc::now() + Duration::seconds(60),
+        renew_after_ms: 30_000,
+        metadata: None,
+    };
+    assert_eq!(
+        serialized_fields(&handoff),
+        required_fields(&document, "HandoffLockResponse")
+    );
+
+    let claimed_any = ClaimAnyLockResponse::Claimed {
+        name: "shard-1".to_string(),
+        lease_id: Uuid::new_v4(),
+        fencing_token: 9,
+        expires_at: Utc::now() + Duration::seconds(60),
+        renew_after_ms: 30_000,
+        metadata: None,
+    };
+    assert_eq!(
+        serialized_fields(&claimed_any),
+        required_fields(&document, "ClaimAnyLockClaimed")
     );
 }
 

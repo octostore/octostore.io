@@ -6,6 +6,7 @@ OCTOSTORE_BIN=${OCTOSTORE_BIN:-octostore}
 OCTOSTORE_SUPERVISOR=${OCTOSTORE_SUPERVISOR:-$ROOT/scripts/reference-supervisor.sh}
 OCTOSTORE_ATLAS_WORKER=${OCTOSTORE_ATLAS_WORKER:-./agent-atlas-worker}
 OCTOSTORE_COMET_WORKER=${OCTOSTORE_COMET_WORKER:-./agent-comet-worker}
+DEMO_TTL=${OCTOSTORE_DEMO_TTL:-10}
 DEMO_DIR=${OCTOSTORE_DEMO_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/octostore-two-agents.XXXXXX")}
 DEMO_OWNS_DIR=0
 if [[ -z "${OCTOSTORE_DEMO_DIR:-}" ]]; then
@@ -51,7 +52,7 @@ echo "shared room: $OCTOSTORE_ELECTION"
 "$OCTOSTORE_SUPERVISOR" election "$OCTOSTORE_ELECTION" agent-atlas \
   "$OCTOSTORE_ATLAS_WORKER" -- \
   "$OCTOSTORE_BIN" election hold "$OCTOSTORE_ELECTION" \
-    --candidate agent-atlas --ttl 5 --acquire-timeout 60 --json \
+    --candidate agent-atlas --ttl "$DEMO_TTL" --acquire-timeout 60 --json \
   >"$DEMO_DIR/agent-atlas.jsonl" 2>"$DEMO_DIR/agent-atlas.err" &
 ATLAS_PID=$!
 ATLAS_PROCESS_PID=$ATLAS_PID
@@ -59,7 +60,7 @@ ATLAS_PROCESS_PID=$ATLAS_PID
 "$OCTOSTORE_SUPERVISOR" election "$OCTOSTORE_ELECTION" agent-comet \
   "$OCTOSTORE_COMET_WORKER" -- \
   "$OCTOSTORE_BIN" election hold "$OCTOSTORE_ELECTION" \
-    --candidate agent-comet --ttl 5 --acquire-timeout 60 --json \
+    --candidate agent-comet --ttl "$DEMO_TTL" --acquire-timeout 60 --json \
   >"$DEMO_DIR/agent-comet.jsonl" 2>"$DEMO_DIR/agent-comet.err" &
 COMET_PID=$!
 COMET_PROCESS_PID=$COMET_PID

@@ -352,12 +352,12 @@ if grep -Fq 'MIGRATION_TOKEN: ${{ secrets.OCTOSTORE_MIGRATION_TOKEN }}' \
   exit 1
 fi
 for workflow in .github/workflows/release.yml .github/workflows/deploy.yml; do
-  if awk '
+  if grep -Fq 'RELEASE_POLICY_TOKEN' < <(awk '
     $0 == "      - name: Migrate production SSH secrets" { found = 1; next }
     found && $0 == "        run: |" { capture = 1; next }
     capture && $0 ~ /^          / { print substr($0, 11); next }
     capture && $0 !~ /^[[:space:]]*$/ { exit }
-  ' "$workflow" | grep -Fq 'RELEASE_POLICY_TOKEN'; then
+  ' "$workflow"); then
     echo "$workflow: read-only policy credential must not perform secret migration" >&2
     exit 1
   fi

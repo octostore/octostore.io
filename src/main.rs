@@ -5,11 +5,13 @@ mod config;
 mod elections;
 mod error;
 mod locks;
+mod mcp;
 mod metrics;
 mod models;
 mod rate_limit;
 mod sessions;
 mod store;
+mod supervisor;
 mod webhooks;
 
 use app::AppState;
@@ -421,12 +423,15 @@ async fn main() -> anyhow::Result<()> {
     let webhook_store = WebhookStore::new(db)?;
     lock_store.set_webhook_store(webhook_store.clone());
 
+    // Shutdown signal channel shared across background expiry tasks and SSE watch streams
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     // Start background expiry tasks
     let expiry_store = lock_store.clone();
-    expiry_store.start_expiry_task();
+    expiry_store.start_expiry_task(shutdown_rx.clone());
 
     let session_expiry_store = session_store.clone();
-    session_expiry_store.start_expiry_task(lock_store.clone());
+    session_expiry_store.start_expiry_task(lock_store.clone(), shutdown_rx.clone());
 
     // Create app state
     let lock_handlers = LockHandlers::new(lock_store.clone());
@@ -445,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
         ),
         session_store: session_store.clone(),
         webhook_store: webhook_store.clone(),
+        shutdown_rx: shutdown_rx.clone(),
     };
 
     // Build only the explicitly configured enrollment surface. Local
@@ -465,6 +471,9 @@ async fn main() -> anyhow::Result<()> {
         .merge(auth_router)
         // Auth routes (always available)
         .route("/auth/token/rotate", post(rotate_token))
+        .route("/auth/agent", post(auth::provision_agent))
+        .route("/auth/agent/claim/:code", get(auth::agent_claim_status))
+        .route("/auth/agent/claim", post(auth::claim_agent))
         // Session routes
         .route("/sessions", post(sessions::create_session))
         .route("/sessions/:id/keepalive", post(sessions::keepalive))
@@ -473,8 +482,10 @@ async fn main() -> anyhow::Result<()> {
             get(sessions::get_session_status).delete(sessions::terminate_session),
         )
         // Lock routes
+        .route("/locks/claim-any", post(locks::claim_any_lock))
         .route("/locks/:name/acquire", post(acquire_lock))
         .route("/locks/:name/acl", put(update_lock_acl))
+        .route("/locks/:name/handoff", post(locks::handoff_lock))
         .route("/locks/:name/release", post(release_lock))
         .route("/locks/:name/renew", post(renew_lock))
         .route("/locks/:name/watch", get(watch_lock))
@@ -532,7 +543,11 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_lock_store, shutdown_auth_service))
+    .with_graceful_shutdown(shutdown_signal(
+        shutdown_lock_store,
+        shutdown_auth_service,
+        shutdown_tx,
+    ))
     .await?;
 
     info!("Server stopped");
@@ -651,7 +666,11 @@ async fn admin_status(
     Ok(axum::Json(response))
 }
 
-async fn shutdown_signal(lock_store: LockStore, auth_service: Arc<AuthService>) {
+async fn shutdown_signal(
+    lock_store: LockStore,
+    auth_service: Arc<AuthService>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) {
     let ctrl_c = async {
         signal::ctrl_c()
             .await
@@ -677,6 +696,9 @@ async fn shutdown_signal(lock_store: LockStore, auth_service: Arc<AuthService>) 
             info!("Received SIGTERM, starting graceful shutdown");
         }
     }
+
+    // Notify active SSE watch streams and background expiry loops to drain cleanly
+    let _ = shutdown_tx.send(true);
 
     // Save fencing counter to database before shutdown
     let fencing_counter = lock_store.get_fencing_counter();
@@ -742,6 +764,7 @@ mod tests {
             ),
             session_store,
             webhook_store,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         }
     }
 
@@ -765,8 +788,13 @@ mod tests {
         Router::new()
             .merge(auth_router)
             .route("/auth/token/rotate", post(rotate_token))
+            .route("/auth/agent", post(auth::provision_agent))
+            .route("/auth/agent/claim/:code", get(auth::agent_claim_status))
+            .route("/auth/agent/claim", post(auth::claim_agent))
+            .route("/locks/claim-any", post(locks::claim_any_lock))
             .route("/locks/:name/acquire", post(acquire_lock))
             .route("/locks/:name/acl", put(update_lock_acl))
+            .route("/locks/:name/handoff", post(locks::handoff_lock))
             .route("/locks/:name/release", post(release_lock))
             .route("/locks/:name/renew", post(renew_lock))
             .route("/locks/:name/watch", get(watch_lock))
@@ -817,6 +845,7 @@ mod tests {
             public_election_watch_limiter: PublicElectionWatchLimiter::new(100, 8),
             session_store,
             webhook_store,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         Router::new()
@@ -900,13 +929,18 @@ mod tests {
             "/auth/github/exchange",
             "/auth/register",
             "/auth/token/rotate",
+            "/auth/agent",
+            "/auth/agent/claim/{code}",
+            "/auth/agent/claim",
             "/sessions",
             "/sessions/{id}",
             "/sessions/{id}/keepalive",
             "/locks",
+            "/locks/claim-any",
             "/locks/{name}",
             "/locks/{name}/acquire",
             "/locks/{name}/acl",
+            "/locks/{name}/handoff",
             "/locks/{name}/release",
             "/locks/{name}/renew",
             "/locks/{name}/watch",
@@ -940,14 +974,19 @@ mod tests {
             ("/auth/github/exchange", "post"),
             ("/auth/register", "post"),
             ("/auth/token/rotate", "post"),
+            ("/auth/agent", "post"),
+            ("/auth/agent/claim/{code}", "get"),
+            ("/auth/agent/claim", "post"),
             ("/sessions", "post"),
             ("/sessions/{id}", "get"),
             ("/sessions/{id}", "delete"),
             ("/sessions/{id}/keepalive", "post"),
             ("/locks", "get"),
+            ("/locks/claim-any", "post"),
             ("/locks/{name}", "get"),
             ("/locks/{name}/acquire", "post"),
             ("/locks/{name}/acl", "put"),
+            ("/locks/{name}/handoff", "post"),
             ("/locks/{name}/release", "post"),
             ("/locks/{name}/renew", "post"),
             ("/locks/{name}/watch", "get"),
@@ -1800,5 +1839,132 @@ mod tests {
         // Metrics should have been recorded
         // We can't easily verify this without access to the app state,
         // but the middleware should run without errors
+    }
+
+    #[tokio::test]
+    async fn test_agent_provision_and_claim_http_endpoints() {
+        use base64::Engine;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let app = create_test_app().await;
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.public_key().as_ref());
+        let ts = chrono::Utc::now().timestamp();
+        let msg = format!("octostore-agent-v1:{pk_b64}:{ts}");
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.sign(msg.as_bytes()).as_ref());
+
+        let prov = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/agent")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "public_key": pk_b64,
+                            "timestamp_unix": ts,
+                            "signature": sig_b64,
+                            "client": "codex-cli"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prov.status(), StatusCode::CREATED);
+        let prov_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(prov.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ns = prov_body["namespace"].as_str().unwrap();
+        let agent_token = prov_body["token"].as_str().unwrap();
+        let claim_url = prov_body["claim_url"].as_str().unwrap();
+        let code = claim_url.split("#code=").nth(1).unwrap();
+
+        // Agent token can acquire locks inside its own namespace, rejected outside.
+        let ok_lock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/locks/{ns}.task-1/acquire"))
+                    .method("POST")
+                    .header("authorization", format!("Bearer {agent_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"ttl_seconds": 60}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_lock.status(), StatusCode::OK);
+
+        let bad_lock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/locks/other-ns.task-1/acquire")
+                    .method("POST")
+                    .header("authorization", format!("Bearer {agent_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"ttl_seconds": 60}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_lock.status(), StatusCode::FORBIDDEN);
+
+        // Claim preview endpoint returns namespace metadata.
+        let preview = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/agent/claim/{code}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(preview.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview_body["namespace"], ns);
+        assert_eq!(preview_body["client_name"], "codex-cli");
+
+        // Admin/human claims the agent namespace.
+        let claimed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/agent/claim")
+                    .method("POST")
+                    .header("x-admin-key", "test_admin_key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"code": code}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.status(), StatusCode::OK);
+        let claimed_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(claimed.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claimed_body["namespace"], ns);
+        assert_eq!(claimed_body["claimed_by"], "admin");
+        assert_ne!(claimed_body["token"].as_str().unwrap(), agent_token);
     }
 }

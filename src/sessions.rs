@@ -315,14 +315,26 @@ impl SessionStore {
             .collect()
     }
 
-    pub fn start_expiry_task(self, lock_store: LockStore) {
+    pub fn start_expiry_task(
+        self,
+        lock_store: LockStore,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_secs(5));
             info!("Started session expiry background task (5s interval)");
 
             loop {
-                interval.tick().await;
-                self.cleanup_expired_sessions(&lock_store);
+                tokio::select! {
+                    _ = interval.tick() => {
+                        self.cleanup_expired_sessions(&lock_store);
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
         });
     }

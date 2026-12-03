@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "octostore",
+      "type": "skill-md",
+      "description": "Coordinate independent agents so one leads a group or owns one exact task before side effects.",
+      "url": "https://octostore.io/agents/SKILL.md",
+      "digest": "sha256:61196494041a88c7ab13aec081816109471032e755757c0d71f09a0fe4087177"
+    }
+  ]
+}

@@ -414,6 +414,154 @@ paths:
                 $ref: '#/components/schemas/AuthToken'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /auth/agent:
+    post:
+      operationId: provisionAgent
+      tags:
+      - Authentication
+      summary: Provision or re-authenticate an autonomous Ed25519 agent identity
+      description: >-
+        Verifies a signed Ed25519 timestamped message (`octostore-agent-v1:<public_key>:<timestamp_unix>`)
+        and creates or re-authenticates an isolated `agent-<fingerprint>` namespace. Unclaimed agents
+        are capped at 5 active locks and receive a single-use human claim URL (`https://octostore.io/claim.html#code=...`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentProvisionRequest'
+      responses:
+        '200':
+          description: Existing agent identity re-authenticated
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentProvisionResponse'
+        '201':
+          description: New autonomous agent namespace provisioned
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentProvisionResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/PublicElectionRateLimited'
+  /auth/agent/claim/{code}:
+    get:
+      operationId: getAgentClaimStatus
+      tags:
+      - Authentication
+      summary: Preview an autonomous agent namespace claim code
+      description: Returns public namespace metadata for an unexpired agent claim code without consuming it.
+      security: []
+      parameters:
+      - name: code
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description: Single-use claim code from `POST /auth/agent`
+      responses:
+        '200':
+          description: Claim code preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentClaimStatusResponse'
+        '404':
+          $ref: '#/components/responses/LockNotFound'
+  /auth/agent/claim:
+    post:
+      operationId: claimAgent
+      tags:
+      - Authentication
+      summary: Claim an autonomous agent namespace for a human account
+      description: >-
+        Consumes a valid claim code, binds the agent namespace to the authenticated caller,
+        lifts the unclaimed active-lock cap, and rotates the agent bearer credential.
+      security:
+      - bearerAuth: []
+      - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentClaimRequest'
+      responses:
+        '200':
+          description: Agent namespace claimed
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentClaimResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/LockNotFound'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+  /locks/claim-any:
+    post:
+      operationId: claimAnyLock
+      tags:
+      - Locks
+      summary: Atomically claim the first free lock from a candidate list
+      description: >-
+        Evaluates up to 50 candidate lock names in order and atomically acquires the first
+        available lock under the caller's namespace and ACL boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimAnyLockRequest'
+      responses:
+        '200':
+          description: One candidate lock was claimed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimAnyLockClaimed'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Every candidate lock is currently held or cooling
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimAnyLockAllHeld'
+        '422':
+          $ref: '#/components/responses/ValidationError'
   /locks/{name}/acquire:
     post:
       operationId: acquireLock
@@ -469,6 +617,14 @@ paths:
                   description: Grace period before another caller may reacquire a released lock
                 acl:
                   $ref: '#/components/schemas/LockAcl'
+                max_holders:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000
+                  default: 1
+                  description: >-
+                    Optional concurrency limit. 1 (default) acquires an exclusive mutex lock;
+                    2..=1000 acquires a slot in a counting semaphore.
       responses:
         '200':
           description: Lock acquired by this principal or held by another principal
@@ -614,6 +770,10 @@ paths:
                   default: 60
                   description: New TTL in seconds (max 1 hour)
                   example: 300
+                metadata:
+                  type: string
+                  maxLength: 1024
+                  description: Optional replacement metadata persisted with the renewed lease
               required:
               - lease_id
       responses:
@@ -629,6 +789,41 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/LeaseNotCurrent'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /locks/{name}/handoff:
+    post:
+      operationId: handoffLock
+      tags:
+      - Locks
+      summary: Atomically hand off an active lock lease
+      description: >-
+        Atomically transfers an active mutex lease to another user or agent (or rotates the lease
+        for the current holder when `to_user` is omitted), issuing a new `lease_id` and incremented
+        `fencing_token` without releasing the lock in between.
+      parameters:
+      - $ref: '#/components/parameters/LockName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HandoffLockRequest'
+      responses:
+        '200':
+          description: Lock lease handed off
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HandoffLockResponse'
+        '400':
+          $ref: '#/components/responses/LeaseNotCurrent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/LockNotFound'
         '422':
           $ref: '#/components/responses/ValidationError'
   /locks/{name}/watch:
@@ -1558,6 +1753,15 @@ components:
           type: string
           nullable: true
           maxLength: 1024
+        max_holders:
+          type: integer
+          minimum: 2
+          maximum: 1000
+          description: Present when acquired as a counting semaphore slot
+        active_holders:
+          type: integer
+          minimum: 1
+          description: Active slot count when acquired as a counting semaphore
     LockHeld:
       type: object
       required: [status, holder_id, expires_at, retry_after_ms, metadata]
@@ -1582,6 +1786,13 @@ components:
           type: string
           nullable: true
           maxLength: 1024
+        max_holders:
+          type: integer
+          minimum: 2
+          maximum: 1000
+        active_holders:
+          type: integer
+          minimum: 1
     LockDelayed:
       type: object
       required: [status, available_at, lock_delay_seconds, retry_after_ms]
@@ -1614,6 +1825,205 @@ components:
           type: integer
           format: int64
           minimum: 0
+        metadata:
+          type: string
+          nullable: true
+          maxLength: 1024
+    AgentProvisionRequest:
+      type: object
+      required: [public_key, timestamp_unix, signature]
+      properties:
+        public_key:
+          type: string
+          description: Base64-encoded 32-byte raw Ed25519 public key
+        timestamp_unix:
+          type: integer
+          format: int64
+          description: Current Unix timestamp in seconds (within 300s of server UTC)
+        signature:
+          type: string
+          description: Base64-encoded 64-byte Ed25519 signature over `octostore-agent-v1:<public_key>:<timestamp_unix>`
+        client:
+          type: string
+          maxLength: 64
+          description: Optional client label (e.g. claude-code, codex-cli)
+    AgentProvisionResponse:
+      type: object
+      required: [agent_id, namespace, token, fingerprint, claimed, max_active_locks]
+      properties:
+        agent_id:
+          type: string
+          format: uuid
+        namespace:
+          type: string
+        token:
+          type: string
+        fingerprint:
+          type: string
+        claimed:
+          type: boolean
+        claim_url:
+          type: string
+          format: uri
+        claim_expires_at:
+          type: string
+          format: date-time
+        max_active_locks:
+          type: integer
+          minimum: 1
+    AgentClaimStatusResponse:
+      type: object
+      required: [namespace, fingerprint, client_name, claimed, expires_at]
+      properties:
+        namespace:
+          type: string
+        fingerprint:
+          type: string
+        client_name:
+          type: string
+        claimed:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+    AgentClaimRequest:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          minLength: 1
+    AgentClaimResponse:
+      type: object
+      required: [agent_id, namespace, fingerprint, claimed_by, claimed_at, token]
+      properties:
+        agent_id:
+          type: string
+          format: uuid
+        namespace:
+          type: string
+        fingerprint:
+          type: string
+        claimed_by:
+          type: string
+        claimed_at:
+          type: string
+          format: date-time
+        token:
+          type: string
+    ClaimAnyLockRequest:
+      type: object
+      required: [names]
+      properties:
+        names:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          default: 60
+        metadata:
+          type: string
+          maxLength: 1024
+        session_id:
+          type: string
+          format: uuid
+        ephemeral:
+          type: boolean
+          default: false
+        lock_delay_seconds:
+          type: integer
+          minimum: 0
+          maximum: 30
+    ClaimAnyLockClaimed:
+      type: object
+      required: [status, name, lease_id, fencing_token, expires_at, renew_after_ms, metadata]
+      properties:
+        status:
+          type: string
+          enum: [claimed]
+        name:
+          type: string
+        lease_id:
+          type: string
+          format: uuid
+        fencing_token:
+          type: integer
+          format: int64
+          minimum: 1
+        expires_at:
+          type: string
+          format: date-time
+        renew_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        metadata:
+          type: string
+          nullable: true
+          maxLength: 1024
+    ClaimAnyLockAllHeld:
+      type: object
+      required: [status, checked, retry_after_ms]
+      properties:
+        status:
+          type: string
+          enum: [all_held]
+        checked:
+          type: integer
+          minimum: 1
+        retry_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+    HandoffLockRequest:
+      type: object
+      required: [lease_id]
+      properties:
+        lease_id:
+          type: string
+          format: uuid
+        to_user:
+          type: string
+          description: Target username, user UUID, or agent fingerprint. Omit to rotate for self.
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+        metadata:
+          type: string
+          maxLength: 1024
+    HandoffLockResponse:
+      type: object
+      required: [name, lease_id, fencing_token, holder_id, expires_at, renew_after_ms]
+      properties:
+        name:
+          type: string
+        lease_id:
+          type: string
+          format: uuid
+        fencing_token:
+          type: integer
+          format: int64
+          minimum: 1
+        holder_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: string
+          format: date-time
+        renew_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        metadata:
+          type: string
+          nullable: true
+          maxLength: 1024
     LockStatus:
       type: object
       required: [name, status, holder_id, fencing_token, expires_at, metadata]
@@ -1647,6 +2057,13 @@ components:
           - $ref: '#/components/schemas/LockAcl'
           nullable: true
           description: Sticky acquire ACL when configured. Token principals are redacted.
+        max_holders:
+          type: integer
+          minimum: 2
+          maximum: 1000
+        active_holders:
+          type: integer
+          minimum: 0
     ListLocksResponse:
       type: object
       required: [locks, total, prefix]

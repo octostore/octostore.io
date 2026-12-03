@@ -51,11 +51,13 @@ printf '%s\n' \
   src/lib.rs \
   src/locks.rs \
   src/main.rs \
+  src/mcp.rs \
   src/metrics.rs \
   src/models.rs \
   src/rate_limit.rs \
   src/sessions.rs \
   src/store.rs \
+  src/supervisor.rs \
   src/webhooks.rs \
   tests/cli_e2e.rs \
   tests/openapi_correspondence.rs \

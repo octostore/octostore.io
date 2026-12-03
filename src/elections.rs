@@ -341,13 +341,18 @@ pub async fn campaign(
         metadata: request.metadata,
     })?;
 
-    match state.lock_handlers.store.acquire_lock_with_prefix_limit(
-        name.clone(),
-        holder_id,
-        AcquireLockOptions::new(ttl_seconds).with_metadata(Some(encoded_metadata)),
-        ELECTION_PREFIX,
-        state.config.max_public_elections,
-    ) {
+    match state
+        .lock_handlers
+        .store
+        .acquire_lock_with_prefix_limit_async(
+            name.clone(),
+            holder_id,
+            AcquireLockOptions::new(ttl_seconds).with_metadata(Some(encoded_metadata)),
+            ELECTION_PREFIX.to_string(),
+            state.config.max_public_elections,
+        )
+        .await
+    {
         Ok(AcquireLockOutcome::Acquired(lock)) => {
             let leader = leader_from_lock(&lock)?;
             let renew_after_ms = (ttl_seconds as u64 * 1_000) / 2;
@@ -427,15 +432,25 @@ pub async fn watch_election(
         .take_while(|event| futures::future::ready(event.is_some()))
         .map(|event| Ok(event.expect("event checked by take_while")));
 
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    let max_watch = Duration::from_secs(state.config.public_election_watch_max_seconds);
     let stream = stream::once(async move { Ok(initial) })
         .chain(updates)
         .map(move |event| {
             let _keep_permit_alive = &permit;
             event
         })
-        .take_until(tokio::time::sleep(Duration::from_secs(
-            state.config.public_election_watch_max_seconds,
-        )));
+        .take_until(async move {
+            let shutdown_wait = async {
+                if shutdown_rx.wait_for(|&stopped| stopped).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(max_watch) => {}
+                _ = shutdown_wait => {}
+            }
+        });
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
@@ -459,7 +474,8 @@ pub async fn renew_leadership(
     let lock = state
         .lock_handlers
         .store
-        .renew_lock(&name, lease_id, holder_id, ttl_seconds)?;
+        .renew_lock_with_metadata_async(name, lease_id, holder_id, ttl_seconds, None)
+        .await?;
     let leader = leader_from_lock(&lock)?;
 
     Ok(Json(CampaignResponse::Leader {
@@ -489,7 +505,8 @@ pub async fn resign_leadership(
     state
         .lock_handlers
         .store
-        .release_lock(&name, lease_id, holder_id)?;
+        .release_lock_async(name, lease_id, holder_id)
+        .await?;
     state.metrics.record_lock_operation("release");
 
     Ok(Json(ResignResponse {
@@ -574,6 +591,7 @@ mod tests {
             ),
             session_store,
             webhook_store,
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         };
 
         let app = Router::new()

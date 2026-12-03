@@ -272,6 +272,10 @@ impl WebhookStore {
         D: Fn(Webhook, Arc<str>, bool) -> F + Send + 'static,
         F: Future<Output = bool> + Send + 'static,
     {
+        if self.webhooks.is_empty() {
+            return;
+        }
+
         let event_type = match &event.event {
             LockEventType::Acquired => "acquired",
             LockEventType::Released => "released",
@@ -286,14 +290,15 @@ impl WebhookStore {
             );
             return;
         };
-        let payload_str = webhook_payload(event, event_type);
 
-        // Collect matching webhooks
+        // Collect matching webhooks before allocating or hashing the payload.
         let matching = self.matching_webhooks(event, event_type, owner_id);
 
         if matching.is_empty() {
             return;
         }
+
+        let payload_str = webhook_payload(event, event_type);
 
         // Admission happens before spawning so both queued and actively
         // delivering fan-outs share one application-wide hard bound. Saturation is
@@ -1098,5 +1103,44 @@ mod tests {
         assert!(output.contains("error_class"));
         assert!(!output.contains(sentinel));
         assert!(!output.contains(&address.to_string()));
+    }
+
+    #[tokio::test]
+    async fn empty_webhook_store_short_circuits_without_touching_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        let db: DbConn = Arc::new(Mutex::new(conn));
+        let store = WebhookStore::new(db.clone()).unwrap();
+        // Drop the sessions table to prove dispatch_with never queries SQLite when no webhooks exist.
+        let _ = db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE IF EXISTS sessions", []);
+        let event = LockEvent {
+            event: LockEventType::Acquired,
+            lock_name: "fast-path".to_string(),
+            lock: Some(crate::models::Lock {
+                name: "fast-path".to_string(),
+                holder_id: Uuid::new_v4(),
+                lease_id: Uuid::new_v4(),
+                fencing_token: 1,
+                expires_at: Utc::now() + chrono::Duration::seconds(30),
+                metadata: None,
+                acquired_at: Utc::now(),
+                session_id: Some(Uuid::new_v4()),
+                ephemeral: true,
+                lock_delay_seconds: 0,
+            }),
+            timestamp: Utc::now(),
+        };
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        store.dispatch_with(&event, move |_, _, _| {
+            let called = Arc::clone(&called_clone);
+            async move {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+        });
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

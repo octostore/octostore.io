@@ -1,0 +1,51 @@
+# OctoStore
+
+> Stop two agents from doing the same work. One shared lease before side effects.
+
+OctoStore is a lightweight, single-binary Rust coordination server (backed by SQLite WAL) and CLI for AI agents, multi-agent swarms, and distributed workers.
+
+## Agent Entry Points
+
+- [Agent Skill (SKILL.md)](https://octostore.io/agents/SKILL.md): Complete operational guide for agents (primitive selection, native supervisor, MCP, autonomous auth, lifecycle contract, exit codes).
+- [Agent Skills Discovery Index](https://octostore.io/.well-known/agent-skills/index.json): RFC v0.2.0 machine-readable skill index with SHA-256 digest.
+- [OpenAPI 3.0 Specification](https://api.octostore.io/openapi.yaml): Full versioned HTTP contract for elections, locks, semaphores, handoffs, claim-any, sessions, webhooks, and agent auth.
+- [API Reference](https://api.octostore.io/docs): Read-only HTTP API documentation.
+- [Human Claim Page](https://octostore.io/claim.html): Claim an autonomous agent namespace with GitHub OAuth.
+
+## Core Capabilities (v0.15.0)
+
+- **Account-free Leader Elections**: Create one shared room (`POST /elections` or `octostore election create --json`) and elect one live coordinator (`POST /elections/{id}/campaign`). Hosted at `https://api.octostore.io` with no login required.
+- **Authenticated Durable Locks & Counting Semaphores**: Hold exclusive leases (`max_holders = 1`) or bounded concurrency slots (`max_holders = 2..=1000`) with monotonic fencing tokens, metadata updates on renew, and session-scoped ephemeral cleanup.
+- **Swarm Coordination Primitives**:
+  - `POST /locks/claim-any` (`octostore lock claim-any`): Atomically claim the first free lock from up to 50 candidate keys.
+  - `POST /locks/{name}/handoff` (`octostore lock handoff`): Atomically transfer an active lease and increment the fencing token to another user or agent.
+- **Native Rust Supervisor (`octostore run`)**: Zero-dependency process-group supervision (`setsid`, monotonic watchdog, `OCTOSTORE_FENCING_TERM` env, secret-free JSONL lifecycle events).
+- **Native MCP Server (`octostore mcp`)**: Stdio JSON-RPC 2.0 server exposing 12 coordination tools for Claude Code, Cursor, Codex, and custom harnesses.
+- **Autonomous Agent Identity (`octostore auth init`)**: Generate an Ed25519 keypair, self-provision a private namespace (`agent-<fingerprint>`), and print a 1-click human claim URL (`https://octostore.io/claim.html#code=...`).
+
+## Quick CLI Commands
+
+```sh
+# 1. Account-free leader election with native supervisor
+ROOM=$(octostore election create --json | jq -r .election_id)
+octostore run election "$ROOM" --candidate agent-a --ttl 30 -- ./worker.sh
+
+# 2. Autonomous agent namespace (Ed25519 keypair, 0600 credentials)
+octostore auth init --json
+
+# 3. Exclusive lock or counting semaphore with native supervisor
+octostore run lock repo/issue-42 --ttl 120 -- ./worker.sh
+octostore run lock pool/gpu --max-holders 4 --ttl 120 -- ./gpu-job.sh
+
+# 4. Atomic work-queue claim across shards
+octostore lock claim-any shard/1 shard/2 shard/3 --ttl 120 --json
+
+# 5. Native stdio MCP server
+octostore mcp
+```
+
+## Source & Releases
+
+- Repository: https://github.com/octostore/octostore.io
+- Releases & Checksums: https://github.com/octostore/octostore.io/releases
+- Crate: https://crates.io/crates/octostore

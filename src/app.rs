@@ -18,4 +18,5 @@ pub struct AppState {
     pub public_election_watch_limiter: PublicElectionWatchLimiter,
     pub session_store: SessionStore,
     pub webhook_store: WebhookStore,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }

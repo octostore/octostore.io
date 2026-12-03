@@ -2,9 +2,9 @@
 name: octostore
 description: Coordinate independent agents so one leads a group or owns one exact task before side effects.
 metadata:
-  version: 0.14.5
-  octostore-cli: ">=0.14.5 <0.15.0"
-  octostore-api: ">=0.14.5 <0.15.0"
+  version: 0.15.0
+  octostore-cli: ">=0.15.0 <0.16.0"
+  octostore-api: ">=0.15.0 <0.16.0"
 ---
 
 # Coordinate agent work with OctoStore
@@ -65,43 +65,51 @@ Quickstarts bound acquisition at 60 seconds. Omit `--acquire-timeout` only when 
 A heartbeat process cannot stop an uncoupled worker. The host must:
 
 1. start `hold` before the worker;
-2. validate `schema_version`, `kind`, `name`, the expected candidate where applicable, and positive `authority_remaining_ms`, `authority_observed_unix_ms`, and `authority_observed_continuous_ms` values on authority events;
+2. validate `schema_version`, `kind`, `name`, expected candidate, and positive `authority_remaining_ms`, `authority_observed_unix_ms`, and `authority_observed_continuous_ms`;
 3. start protected work only after `leader` or `acquired`;
-4. continuously monitor JSONL and process exit; and
-5. reject future or stale timestamps, subtract the greater of wall-clock queue age and same-host suspend-inclusive queue age from `authority_remaining_ms`, cancel or fence work before the adjusted budget elapses, and treat `released`, `lost`, `uncertain`, `error`, malformed output, or unexpected exit as terminal.
+4. monitor JSONL and exit continuously;
+5. reject future or stale timestamps, subtract the greater of wall-clock and same-host suspend-inclusive queue age from `authority_remaining_ms`, cancel work before the adjusted budget elapses, and treat `released`, `lost`, `uncertain`, `error`, malformed output, or unexpected exit as terminal.
 
-Run the supervisor and its `hold` child on the same host and boot; never relay or persist authority events across machines or restarts because continuous-clock timestamps are host-local. The installer provides `octostore-supervisor`; `scripts/reference-supervisor.sh` in the repository and crate is the same tested reference. It requires `jq` and Perl with `Time::HiRes`, starts a detached lifetime guardian before the hold can gain authority, and preserves group identity through containment even if a wrapper leader dies. Pass the emitted `term` to downstream systems that can reject stale writes. Already-issued external effects may still require reconciliation.
-
-The portable reference contains cooperative hold and worker process groups, not a security sandbox. The worker and its descendants must not daemonize, call `setsid`, create a new process group, or hand work to another service. Use a platform containment boundary such as a dedicated container or cgroup for workers that may detach or are not trusted to follow that contract.
-
-The reference supervisor re-emits `leader` or `acquired` only after the protected worker process is launched. If a worker has a real application-readiness point, set `OCTOSTORE_SUPERVISOR_REQUIRE_WORKER_READY=1`; the worker must touch the path in `OCTOSTORE_SUPERVISOR_READY_FILE` only after its handlers and work gate are ready. The supervisor will not report authority to its caller before that acknowledgement.
+Run supervisor and `hold` on the same host and boot; never relay authority events across machines or restarts. `octostore-supervisor` (`scripts/reference-supervisor.sh`) requires `jq` and Perl with `Time::HiRes`, arms a detached guardian, and contains cooperative process groups (not a security sandbox; untrusted or daemonizing workers need a container/cgroup). Set `OCTOSTORE_SUPERVISOR_REQUIRE_WORKER_READY=1` to gate reporting on `OCTOSTORE_SUPERVISOR_READY_FILE`. Pass `term` downstream to fence stale writes.
 
 ## Lifecycle contract
 
-JSONL events use `schema_version: 1`. Known events are `waiting`, `leader`, `acquired`, `renewed`, `released`, `lost`, `uncertain`, and `error`. `leader`, `acquired`, and `renewed` include `authority_remaining_ms`, a non-secret relative safety budget calculated from the CLI's scheduler and suspend-inclusive deadlines; `authority_observed_unix_ms`, its wall-clock emission time; and `authority_observed_continuous_ms`, its same-host suspend-inclusive emission time. Ignore unknown additive fields. Fail closed on a future or stale emission time, unknown schema version, or event.
+JSONL uses `schema_version: 1`. Events: `waiting`, `leader`, `acquired`, `renewed`, `released`, `lost`, `uncertain`, `error`. Authority events include `authority_remaining_ms`, `authority_observed_unix_ms`, and `authority_observed_continuous_ms`. Ignore unknown fields; fail closed on future or stale emission time or unknown schema/event.
 
-Exit codes:
+Exit codes: `0` ok/released, `11` acquire timeout (do not act), `20` lost/uncertain (stop side effects), `64` usage error, `70` unexpected failure, `130`/`143` signal after bounded release. Use `election|lock status|watch` for read-only observation.
 
-- `0`: read succeeded, or authority was cleanly released;
-- `11`: timed out before acquisition — do not do the work;
-- `20`: authority was lost or uncertain — stop side effects;
-- `64`: invalid command or configuration — fix it before retrying;
-- `70`: unexpected failure — treat the work as not owned;
-- `130` / `143`: interrupted or terminated after a bounded release attempt.
+## Native supervisor, MCP, and autonomous auth
 
-For read-only observation, use `election status|watch` or `lock status|watch`. Watch streams are best-effort hints; the CLI reconciles current status after signals and reconnects.
+Use the zero-dependency Rust subcommands directly on `0.15.x`:
+
+```sh
+octostore run election "$OCTOSTORE_ELECTION" --candidate "$AGENT_ID" --ttl 30 -- "$AGENT_WORKER"
+octostore run lock "pool/gpu" --max-holders 4 --ttl 120 -- "$AGENT_WORKER"
+octostore lock claim-any shard.1 shard.2 --ttl 120 --json
+octostore mcp
+```
+
+`octostore run` (`supervise`) isolates a `setsid` process group, exports `OCTOSTORE_FENCING_TERM`, enforces a monotonic watchdog, and emits secret-free JSONL. `octostore mcp` serves 12 coordination tools over stdio JSON-RPC 2.0.
+
+Without a configured token, show this 4-line consent card before `octostore auth init --json`:
+
+- **Namespace:** Creates private `agent-<fingerprint>` backed by `0600` Ed25519 keys in `~/.config/octostore/`.
+- **Permissions:** Lock operations strictly inside your namespace.
+- **Quota:** Up to 5 active locks until claimed.
+- **Human claim:** Prints `https://octostore.io/claim.html#code=...` to link a GitHub account.
+
+Drop-in `AGENTS.md` rule:
+
+```markdown
+Acquire an OctoStore election or lock via `octostore run` or `octostore mcp` before shared side effects. Pass `OCTOSTORE_FENCING_TERM` downstream and stop immediately on `lost`, `uncertain`, or exit `20`.
+```
 
 ## Safety boundaries
 
-- A lease is temporary advisory authority, not exactly-once execution or permission for irreversible work.
-- Ask for human approval wherever the underlying task requires it.
-- Make downstream writes idempotent and fencing-aware where possible.
-- Public room IDs are hard-to-guess coordination addresses, not private authentication. Do not put sensitive metadata in them.
-- OctoStore does not assign tasks, execute tools, store branches, merge work, or prove downstream correctness.
-- Use one authority. The supported server topology is one OctoStore process backed by its SQLite database, not a high-availability consensus cluster.
+- A lease is temporary advisory authority, not exactly-once execution. Ask for human approval wherever the task requires it.
+- Make downstream writes idempotent and fencing-aware. Never put secrets in public room IDs.
+- Use one authority: one OctoStore process backed by SQLite, not a high-availability consensus cluster.
 
 ## Installation and version
 
-Report what you read as `octostore skill 0.14.5`. Check the CLI with `octostore --version`; this skill supports CLI/API `0.14.x`.
-
-If the CLI is missing, ask before installing software. Prefer a pinned release, inspect the installer first, and use its checksum-verified path. Never silently pipe an unreviewed network response into a shell. The repository is <https://github.com/octostore/octostore.io>; exact HTTP contracts are at <https://api.octostore.io/docs>.
+Report what you read as `octostore skill 0.15.0`. Check `octostore --version`; supports CLI/API `0.15.x`. Ask before installing software, inspect the pinned installer first, and verify checksums. Repo: <https://github.com/octostore/octostore.io>; HTTP docs: <https://api.octostore.io/docs>.

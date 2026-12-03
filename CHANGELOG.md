@@ -2,6 +2,31 @@
 
 All notable changes to Octostore will be documented in this file.
 
+## v0.15.0 - 2026-12-03
+
+OctoStore adds native Rust supervision, an embedded stdio MCP server, autonomous Ed25519 agent identities with a 1-click human Claim UI, swarm coordination primitives, and a single-node SQLite concurrency overhaul while remaining rollback-compatible with `v0.13.2`.
+
+### Added
+
+- Native Rust supervisor (`octostore run` / alias `octostore supervise`) for elections and locks with `setsid` process-group containment, monotonic watchdog, `OCTOSTORE_FENCING_TERM` / `OCTOSTORE_LOCK_NAME` / `OCTOSTORE_ELECTION_ID` exports, and secret-free JSONL lifecycle events with zero external shell dependencies.
+- Native stdio JSON-RPC 2.0 MCP server (`octostore mcp`) exposing 12 coordination tools across elections, locks, counting semaphores, `claim-any`, and `handoff`.
+- Autonomous Ed25519 keypair namespace provisioning (`POST /auth/agent`, `GET /auth/agent/claim/:code`, `POST /auth/agent/claim`, `octostore auth init`, `octostore auth status`) with a 5-lock unclaimed cap and 1-click human Claim UI (`https://octostore.io/claim.html`).
+- Swarm coordination primitives: counting semaphores (`max_holders = 2..=1000`), metadata updates on `POST /locks/:name/renew`, atomic `POST /locks/claim-any` (`octostore lock claim-any`), and atomic lease transfer `POST /locks/:name/handoff` (`octostore lock handoff`).
+- Online compacted SQLite snapshots via `octostore backup` (`VACUUM INTO ?1` with `0600` permissions).
+- Agent-native discovery artifacts at `/llms.txt` and `/.well-known/agent-skills/index.json` (RFC v0.2.0 with SHA-256 digest verification).
+
+### Changed
+
+- SQLite single-node concurrency overhaul: `synchronous=NORMAL`, `busy_timeout=5000`, `temp_store=MEMORY`, `cache_size=-16000`, single-transaction `BEGIN IMMEDIATE` acquire (fencing + lock + ACL), in-memory `user_cache` and `acl_cache`, O(1) atomic active-lock counters, DashMap/admission guard drop before SSE broadcast, `spawn_blocking` offloads in HTTP handlers, and empty-webhook short-circuiting.
+- Wired graceful `tokio::sync::watch` shutdown cancellation into expiry tasks and `/locks/:name/watch` / `/elections/:id/watch` SSE streams.
+- Parameterized `scripts/two-agent-supervised-demo.sh` lease TTL via `OCTOSTORE_DEMO_TTL` (default `10`).
+
+### Security
+
+- Hash non-static bearer tokens with SHA-256 (`sha256:<hex>`) at rest in SQLite while preserving `v0.13.2` static-token downgrade compatibility and rejecting literal `sha256:` bearer strings.
+- Enforce per-IP invalid-token rate limiting (30 failures per 60 seconds).
+- Pin strict SHA-256 CSP on `site/claim.html` and scrub `#code=` from browser history on load.
+
 ## v0.14.5 - 2026-12-02
 
 ### Fixed
