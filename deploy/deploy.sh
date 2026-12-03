@@ -412,7 +412,7 @@ verify_exact_site_tree() {
     cd "$DEPLOY_ROOT/site"
     find . -type f -print | sed 's#^\./##' | LC_ALL=C sort
   ) >"$actual_list"
-  if find "$DEPLOY_ROOT/site" -type l -print | sed -n '1p' | grep -q .; then
+  if [[ -n $(find "$DEPLOY_ROOT/site" -type l -print) ]]; then
     echo "ERROR: served site tree contains a symlink, which is outside the exact-file manifest" >&2
     return 1
   fi
@@ -441,8 +441,9 @@ verify_exact_site_tree() {
 }
 
 read_api_version() {
-  curl -fsS --max-time 3 "$API_ORIGIN/openapi.yaml" 2>/dev/null \
-    | awk '$1 == "version:" { print $2; exit }'
+  local spec_file="$VERIFY_DIR/openapi-version.yaml"
+  curl -fsS --max-time 5 "$API_ORIGIN/openapi.yaml" -o "$spec_file" 2>/dev/null || return 1
+  awk '$1 == "version:" { print $2; exit }' "$spec_file"
 }
 
 verify_api_version() {
