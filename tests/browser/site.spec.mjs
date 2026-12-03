@@ -15,6 +15,7 @@ function captureRuntimeFailures(page) {
   page.on("requestfailed", (request) => {
     failures.push(`requestfailed: ${request.method()} ${request.url()} ${request.failure()?.errorText ?? "unknown"}`);
   });
+
   return failures;
 }
 
@@ -30,6 +31,7 @@ async function assertNoHorizontalOverflow(page) {
     clientWidth: document.documentElement.clientWidth,
     scrollWidth: document.documentElement.scrollWidth,
   }));
+
   expect(dimensions.scrollWidth, JSON.stringify(dimensions)).toBeLessThanOrEqual(dimensions.clientWidth + 1);
 }
 
@@ -37,6 +39,7 @@ async function assertNoWcagViolations(page) {
   const results = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
     .analyze();
+
   expect(results.violations, JSON.stringify(results.violations, null, 2)).toEqual([]);
 }
 
@@ -53,27 +56,33 @@ for (const surface of [
         viewport: { width: viewport.width, height: viewport.height },
         reducedMotion: "reduce",
       });
+
       const page = await context.newPage();
       const failures = captureRuntimeFailures(page);
 
       await page.goto(surface.path, { waitUntil: "networkidle" });
       await expect(page.getByRole("heading", { level: 1, name: surface.heading })).toBeVisible();
+
       if (surface.name === "home") {
         const wire = await page.locator(".coordination-stage").boundingBox();
         expect(wire, "homepage coordination wire must render").not.toBeNull();
         expect(wire.y, JSON.stringify(wire)).toBeLessThan(viewport.height);
         expect(wire.y + wire.height, JSON.stringify(wire)).toBeGreaterThan(0);
       }
+
       await assertNoHorizontalOverflow(page);
       await assertNoWcagViolations(page);
       await screenshot(page, `${surface.name}-${viewport.name}-first-viewport`);
 
       await page.keyboard.press("Tab");
       await expect(page.locator(":focus")).toBeVisible();
+
       const focusStyle = await page.locator(":focus").evaluate((element) => {
         const style = getComputedStyle(element);
+
         return { outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth };
       });
+
       expect(focusStyle.outlineStyle).not.toBe("none");
       expect(Number.parseFloat(focusStyle.outlineWidth)).toBeGreaterThanOrEqual(2);
 
@@ -88,6 +97,7 @@ test("homepage creates one shared room and produces two copyable instructions", 
     permissions: ["clipboard-read", "clipboard-write"],
     viewport: { width: 1440, height: 1000 },
   });
+
   const page = await context.newPage();
   const failures = captureRuntimeFailures(page);
 
@@ -135,6 +145,7 @@ test("agents page copy control works from the keyboard", async ({ browser }) => 
     permissions: ["clipboard-read", "clipboard-write"],
     viewport: { width: 1440, height: 1000 },
   });
+
   const page = await context.newPage();
   const failures = captureRuntimeFailures(page);
   await page.goto("/agents/", { waitUntil: "networkidle" });
@@ -146,11 +157,11 @@ test("agents page copy control works from the keyboard", async ({ browser }) => 
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("git clone");
   const skillInstall = await page.evaluate(() => navigator.clipboard.readText());
   expect(skillInstall).toContain(
-    "git clone --branch v0.14.4 --depth 1 https://github.com/octostore/octostore.io",
+    "git clone --branch v0.14.5 --depth 1 https://github.com/octostore/octostore.io",
   );
   expect(skillInstall).toContain("npm ci --ignore-scripts --no-audit --no-fund");
   expect(skillInstall).toContain("./node_modules/.bin/skills add \\");
-  expect(skillInstall).toContain("https://github.com/octostore/octostore.io/tree/v0.14.4");
+  expect(skillInstall).toContain("https://github.com/octostore/octostore.io/tree/v0.14.5");
   expect(skillInstall).toContain("--skill octostore --agent codex -y");
   expect(skillInstall).not.toMatch(/\bnpx\b/);
 
@@ -163,6 +174,7 @@ test("public protected-work examples keep the worker behind the supervisor", asy
     permissions: ["clipboard-read", "clipboard-write"],
     viewport: { width: 1440, height: 1000 },
   });
+
   const page = await context.newPage();
   const failures = captureRuntimeFailures(page);
 
@@ -233,12 +245,14 @@ test("reduced-motion preference disables first-viewport animation", async ({ bro
     reducedMotion: "reduce",
     viewport: { width: 1440, height: 1000 },
   });
+
   const page = await context.newPage();
   await page.goto("/", { waitUntil: "networkidle" });
 
   for (const selector of [".agent-hero-copy", ".coordination-stage"]) {
     await expect(page.locator(selector)).toHaveCSS("animation-name", "none");
   }
+
   await expect(page.locator("html")).toHaveCSS("scroll-behavior", "auto");
   await context.close();
 });

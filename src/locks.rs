@@ -269,7 +269,9 @@ fn caller_in_acl(acl: &LockAcl, username: Option<&str>, token: Option<&str>) -> 
                 .unwrap_or(false);
         }
         if let Some(rest) = principal.strip_prefix("token:") {
-            return token.map(|t| t == rest).unwrap_or(false);
+            return token
+                .map(|t| crate::auth::constant_time_eq(t.as_bytes(), rest.as_bytes()))
+                .unwrap_or(false);
         }
         false
     })
@@ -554,6 +556,7 @@ pub async fn update_lock_acl(
     let is_admin = user_id == uuid::Uuid::nil();
 
     validate_lock_name(&name)?;
+    ensure_namespace_access(&state, user_id, &name)?;
     validate_acl(&req.acl)?;
     let acl = normalize_acl(&req.acl);
 
@@ -2357,5 +2360,79 @@ oauth_dashboard_url: None,
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_update_lock_acl_enforces_namespace_and_reserved_election_prefix() {
+        let (app, _tmp, _store, _user_id) = test_app_with_store().await;
+
+        // test_app_with_store() already scopes testtoken to namespace "team-a".
+        // Cross-namespace vacant lock MUST return 403 Forbidden (not 404 existence oracle).
+        let vacant_probe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/locks/team-b.secret-vacant/acl")
+                    .method("PUT")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"acl": {"acquire": ["user:testuser"]}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vacant_probe.status(), StatusCode::FORBIDDEN);
+
+        // Acquire team-b.secret-held as user2, then verify testuser still gets 403.
+        let held_acq = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/locks/team-b.secret-held/acquire")
+                    .method("POST")
+                    .header("authorization", "Bearer token2")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"ttl_seconds": 60}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held_acq.status(), StatusCode::OK);
+
+        let held_probe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/locks/team-b.secret-held/acl")
+                    .method("PUT")
+                    .header("authorization", "Bearer testtoken")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"acl": {"acquire": ["user:testuser"]}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held_probe.status(), StatusCode::FORBIDDEN);
+
+        // Even admins cannot attach ACLs to the reserved __election/ namespace.
+        let election_acl = app
+            .oneshot(
+                Request::builder()
+                    .uri("/locks/__election%2Froom-123/acl")
+                    .method("PUT")
+                    .header("x-admin-key", "test_admin_key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"acl": {"acquire": ["user:testuser"]}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(election_acl.status(), StatusCode::FORBIDDEN);
     }
 }

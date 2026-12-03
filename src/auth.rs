@@ -48,6 +48,19 @@ struct StoredIdentity {
     identity_source: String,
 }
 
+/// Constant-time byte slice comparison to avoid timing leaks on secret checks.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_diff = a.len() ^ b.len();
+    let mut diff = len_diff;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
 // ---------------------------------------------------------------------------
 // Local-auth helpers
 // ---------------------------------------------------------------------------
@@ -219,9 +232,14 @@ impl AuthService {
             info!("Loaded {} tokens into auth cache", token_cache.len());
         }
 
+        let http_client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
         Ok(Self {
             db,
-            http_client: Client::new(),
+            http_client,
             config,
             token_cache: Arc::new(token_cache),
             oauth_states: Arc::new(Mutex::new(HashMap::new())),
@@ -843,6 +861,11 @@ impl AuthService {
         if !Self::identity_source_is_active(&self.config, &identity_source) {
             return Err(AppError::Unauthorized);
         }
+        if identity_source == IDENTITY_SOURCE_STATIC {
+            return Err(AppError::Forbidden(
+                "static tokens are configured by the server and cannot be rotated".to_string(),
+            ));
+        }
         let user_id = Uuid::parse_str(&user_id)?;
 
         let updated_rows = conn.execute(
@@ -872,7 +895,10 @@ impl AuthService {
                 .or_else(|| headers.get("x-octostore-admin-key"))
                 .and_then(|v| v.to_str().ok());
 
-            if provided_key == Some(admin_key) {
+            if provided_key
+                .map(|provided| constant_time_eq(provided.as_bytes(), admin_key.as_bytes()))
+                .unwrap_or(false)
+            {
                 return Ok(Uuid::nil());
             }
         }
@@ -996,6 +1022,16 @@ impl AuthService {
             users.push(user_result?);
         }
         Ok(users)
+    }
+
+    pub fn user_count(&self) -> Result<usize> {
+        let conn = self.db.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE id <> ?",
+            params![Uuid::nil().to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 }
 
@@ -2026,5 +2062,30 @@ mod tests {
                 ("bob".to_string(), "tok2".to_string()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_rotate_static_token_is_forbidden_and_preserves_restart() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut cfg = local_config();
+        cfg.database_url = tmp.path().to_str().unwrap().to_string();
+        cfg.local_registration_enabled = false;
+        cfg.static_tokens = Some("ops:static-secret-123".to_string());
+
+        let svc = make_service(cfg.clone());
+        svc.seed_static_tokens().unwrap();
+
+        let err = svc.rotate_token("static-secret-123").await.unwrap_err();
+        assert!(
+            matches!(err, AppError::Forbidden(_)),
+            "expected Forbidden when rotating a static token, got {err:?}"
+        );
+
+        // Re-seeding on restart must still succeed with the original static token intact.
+        let restarted = make_service(cfg);
+        restarted.seed_static_tokens().unwrap();
+        assert!(restarted
+            .authenticate(&bearer_headers("static-secret-123"))
+            .is_ok());
     }
 }

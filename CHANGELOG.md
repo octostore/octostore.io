@@ -2,6 +2,18 @@
 
 All notable changes to Octostore will be documented in this file.
 
+## v0.14.5 - 2026-12-02
+
+### Fixed
+
+- Prevent `POST /auth/token/rotate` from mutating server-managed `STATIC_TOKENS` identities in SQLite, which previously caused a startup conflict on restart.
+- Enforce namespace boundaries and reserved `__election/` prefix rejection in `PUT /locks/:name/acl` before lock lookup, removing a cross-namespace existence oracle.
+- Fix the default `RUST_LOG` target filter from `octostore_lock` to `octostore` so server logs are emitted by default.
+- Verify SQLite liveness (`SELECT 1`) in `GET /health` and avoid cloning all active locks or loading all users on `GET /status`.
+- Add a 10-second timeout to the outbound GitHub OAuth HTTP client, constant-time comparison for admin keys and `token:` ACL checks, and a missing `std::fs::File` path in the non-Unix token-file reader.
+- Fix YAML frontmatter indentation under `metadata:` in `skills/octostore/SKILL.md` and `site/agents/SKILL.md`.
+- Sync `ARCHITECTURE.md` and `ROADMAP.md` with the v0.14 agent-first CLI, ACL, SSE watch, and supervisor release.
+
 ## v0.14.4 - 2026-08-10
 
 ### Fixed

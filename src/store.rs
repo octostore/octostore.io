@@ -1166,6 +1166,22 @@ CREATE TABLE IF NOT EXISTS fencing_counter (
             .collect()
     }
 
+    pub fn active_lock_count(&self) -> usize {
+        self.locks
+            .iter()
+            .filter(|entry| !entry.value().is_expired())
+            .count()
+    }
+
+    pub fn check_db_health(&self) -> bool {
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .map(|val| val == 1)
+            .unwrap_or(false)
+    }
+
     /// Releases every ephemeral lock for a session and reports durability
     /// failures so callers retain cleanup state instead of acknowledging or
     /// forgetting teardown while a session-bound lease remains live.

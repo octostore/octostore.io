@@ -1951,7 +1951,7 @@ fn read_token_file(path: &Path) -> Result<String, String> {
 
 #[cfg(not(unix))]
 fn read_token_file(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path)
+    let mut file = std::fs::File::open(path)
         .map_err(|error| format!("could not open OCTOSTORE_TOKEN_FILE: {error}"))?;
     if !file
         .metadata()

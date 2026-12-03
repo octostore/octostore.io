@@ -30,7 +30,7 @@ def probe_with(responses: list[tuple[int, bytes, int]], verbose: bool = False) -
 assert probe_with([
     (200, b'{"status":"ok"}', 10),
     (401, b"", 10),
-    (200, b"info:\n  version: 0.14.4\n", 10),
+    (200, b"info:\n  version: 0.14.5\n", 10),
     (200, b"<title>OctoStore</title>", 10),
 ]) == ""
 
@@ -38,7 +38,7 @@ assert probe_with([
 alert = probe_with([
     (503, b"unavailable", 10),
     (401, b"", 10),
-    (200, b"info:\n  version: 0.14.4\n", 10),
+    (200, b"info:\n  version: 0.14.5\n", 10),
     (200, b"<title>OctoStore</title>", 10),
 ])
 assert alert.startswith("🚨 **OctoStore down**")

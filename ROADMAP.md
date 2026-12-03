@@ -1,55 +1,54 @@
 # OctoStore roadmap
 
-OctoStore is becoming the smallest useful leader-election service: instantly hosted when several remote processes need one leader, self-hosted when the control boundary or broader task coordination matters.
+OctoStore is the smallest useful coordination referee for distributed processes and agent fleets: account-free hosted leader elections when several processes need one coordinator, and an authenticated single-binary lease server when task ownership, sessions, ACLs, and private coordination matter.
 
-## Shipped
+## Shipped (through v0.14.5)
 
 ### Coordination core
 
 - lock acquire, renew, release, and status
-- TTL expiry and optional lock-delay grace periods
-- monotonic fencing terms
-- SQLite WAL persistence and restart recovery
-- hierarchical lock namespaces
-- per-lock metadata
+- TTL expiry and durable lock-delay cooling tombstones (rollback-compatible with v0.13.2)
+- monotonic fencing terms surviving full lock release and restart
+- SQLite WAL persistence, startup recovery, and `SELECT 1` health probing
+- hierarchical lock namespaces and per-lock metadata
+- per-lock sticky ACLs (`user:<name>`, `token:<secret>` with status redaction)
 
-### Agent operations
+### Agent-first CLI, skill, and supervision
 
-- sessions and keepalive
-- ephemeral locks tied to session liveness
-- SSE lock watches
-- signed webhooks
+- single-binary CLI: `octostore serve`, `election create|hold|status|watch`, `lock hold|status|watch`
+- versioned `schema_version: 1` JSONL lifecycle events with suspend-inclusive safety budgets and deterministic exit codes
+- canonical installable agent skill (`skills/octostore/SKILL.md`) and tested reference supervisor (`scripts/reference-supervisor.sh`)
+- sessions, keepalive, and ephemeral locks tied to session liveness
+- bounded, capability-free SSE lock watches and public election SSE watches (`GET /elections/:id/watch`)
+- DNS-pinned, HTTPS-only signed webhooks
 - status, admin, metrics, and time-series endpoints
 
-### Access
+### Access and security
 
-- static token and token-file authentication
-- optional GitHub OAuth
-- per-user namespace scopes
-- account-free, capability-based remote leader election
-- per-client public-election admission limits
+- static token and descriptor-validated token-file authentication (`O_NOFOLLOW`, mode checks)
+- hardened GitHub OAuth (`__Host-` state cookie, 60s one-time handoff exchange) and loopback-restricted optional local registration
+- per-user namespace scopes and pseudonymized `public_holder_id`
+- account-free, capability-based remote leader election with per-client admission limits and watch stream caps
 
-## Next
+## Next (v0.15)
 
-### Fleet ergonomics
+### Agent-era runtime and ergonomics
 
-- first-party shell and TypeScript helpers that remain thin wrappers over HTTP
-- jittered campaign and renewal recipes
-- structured election metadata and fleet dashboards
-- event streams for public election changes
+- native Rust `octostore run` / `octostore supervise` replacing `scripts/reference-supervisor.sh` (eliminating `jq`/`perl`/`seq` dependencies and 50 Hz fork overhead)
+- thin `octostore mcp` stdio server and Claude Code / Codex plugin + `llms.txt` discovery packaging
+- anonymous Ed25519 keypair namespace provisioning with 1-click human Claim URL
+- counting semaphores (`max_holders = K`), metadata updates on renew, atomic lease handoff, and claim-any-one batch acquire
 
-### Multi-tenant hardening
+### Single-node performance and hardening
 
-- per-lock ACLs
-- explicit organization and team namespaces
-- operator-configurable room quotas
-- hashed-at-rest static bearer tokens
+- dedicated SQLite writer / `spawn_blocking` off Tokio workers, single-transaction acquire, and in-memory user/ACL caching with atomic active-lock counters
+- hashed-at-rest bearer tokens and webhook secrets
+- configurable trusted proxy headers, invalid-token rate limiting, and shutdown cancellation for `/locks/:name/watch`
 
 ### Durability and operations
 
-- online SQLite backup command
-- startup integrity report and migration visibility
-- webhook retry policy and dead-letter inspection
+- online SQLite backup command (`octostore backup`)
+- webhook retry backoff, dead-letter inspection, and shared HTTP client pooling
 - exportable OpenTelemetry traces
 
 ## Non-goals

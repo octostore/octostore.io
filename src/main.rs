@@ -181,7 +181,9 @@ fn require_admin(headers: &axum::http::HeaderMap, state: &AppState) -> crate::er
         });
 
     let admin_key_valid = match (&provided_key, &state.config.admin_key) {
-        (Some(provided), Some(expected)) => provided == expected,
+        (Some(provided), Some(expected)) => {
+            crate::auth::constant_time_eq(provided.as_bytes(), expected.as_bytes())
+        }
         _ => false,
     };
 
@@ -369,7 +371,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "octostore_lock=debug,tower_http=debug,axum::rejection=trace".into()
+                "octostore=debug,tower_http=debug,axum::rejection=trace".into()
             }),
         )
         .with(tracing_subscriber::fmt::layer())
@@ -537,21 +539,33 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn health_check(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    if !state.lock_handlers.store.check_db_health() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": "database unavailable",
+            })),
+        );
+    }
     let db_size_bytes = std::fs::metadata(&state.config.database_url)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
 
-    Json(serde_json::json!({
-        "status": "ok",
-        "storage": "wal",
-        "db_size_bytes": db_size_bytes,
-    }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "storage": "wal",
+            "db_size_bytes": db_size_bytes,
+        })),
+    )
 }
 
 async fn status_check(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let active_locks = state.lock_handlers.store.get_all_active_locks();
-    let users = state.auth_service.get_all_users().unwrap_or_default();
+    let active_locks = state.lock_handlers.store.active_lock_count();
+    let total_users = state.auth_service.user_count().unwrap_or(0);
     let uptime_seconds = state.metrics.start_time.elapsed().as_secs();
     let total_acquires = state
         .metrics
@@ -565,8 +579,8 @@ async fn status_check(State(state): State<AppState>) -> Json<serde_json::Value> 
     Json(serde_json::json!({
         "status": "ok",
         "uptime_seconds": uptime_seconds,
-        "active_locks": active_locks.len(),
-        "total_users": users.len(),
+        "active_locks": active_locks,
+        "total_users": total_users,
         "total_acquires": total_acquires,
         "total_releases": total_releases
     }))
