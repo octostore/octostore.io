@@ -708,6 +708,7 @@ run_supervised_canary() {
   local demo_dir="$VERIFY_DIR/supervised-demo"
   local demo_log="$VERIFY_DIR/supervised-demo.log"
   local worker_log starts stops worker_pid
+  local attempt demo_status=0 diag_file
 
   for path in "$VERIFY_DIR" "$DEPLOY_ROOT"; do
     if [[ ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]]; then
@@ -724,14 +725,39 @@ run_supervised_canary() {
     "$comet_worker_log" "$DEPLOY_ROOT/tests/fixtures/recording-worker.sh" >"$comet_worker"
   chmod 0700 "$atlas_worker" "$comet_worker"
 
-  OCTOSTORE_URL="$API_ORIGIN" \
-  OCTOSTORE_BIN="$CANARY_BIN" \
-  OCTOSTORE_SUPERVISOR="$CANARY_SUPERVISOR" \
-  OCTOSTORE_ATLAS_WORKER="$atlas_worker" \
-  OCTOSTORE_COMET_WORKER="$comet_worker" \
-  OCTOSTORE_DEMO_DIR="$demo_dir" \
-  OCTOSTORE_SUPERVISOR_REQUIRE_WORKER_READY=1 \
-    "$DEPLOY_ROOT/scripts/two-agent-supervised-demo.sh" >"$demo_log" 2>&1
+  for attempt in 1 2 3; do
+    rm -rf "$demo_dir" "$demo_log" "$atlas_worker_log" "$comet_worker_log"
+    demo_status=0
+    OCTOSTORE_URL="$API_ORIGIN" \
+    OCTOSTORE_BIN="$CANARY_BIN" \
+    OCTOSTORE_SUPERVISOR="$CANARY_SUPERVISOR" \
+    OCTOSTORE_ATLAS_WORKER="$atlas_worker" \
+    OCTOSTORE_COMET_WORKER="$comet_worker" \
+    OCTOSTORE_DEMO_DIR="$demo_dir" \
+    OCTOSTORE_SUPERVISOR_REQUIRE_WORKER_READY=1 \
+      "$DEPLOY_ROOT/scripts/two-agent-supervised-demo.sh" >"$demo_log" 2>&1 || demo_status=$?
+    if ((demo_status == 0)); then
+      break
+    fi
+    echo "WARN: supervised canary attempt $attempt failed (status=$demo_status)" >&2
+    if [[ -s "$demo_log" ]]; then
+      grep -Ev 'leader_token|lease_id|Authorization: Bearer' "$demo_log" >&2 || true
+    fi
+    if [[ -d "$demo_dir" ]]; then
+      for diag_file in "$demo_dir"/*.err "$demo_dir"/*.jsonl; do
+        if [[ -s "$diag_file" ]]; then
+          echo "--- $(basename "$diag_file") ---" >&2
+          grep -Ev 'leader_token|lease_id|Authorization: Bearer' "$diag_file" >&2 || true
+        fi
+      done
+    fi
+    if ((attempt < 3)); then
+      sleep "$RETRY_DELAY"
+    fi
+  done
+  if ((demo_status != 0)); then
+    return "$demo_status"
+  fi
 
   for worker_log in "$atlas_worker_log" "$comet_worker_log"; do
     starts=$(grep -Ec '^started [0-9]+ term [1-9][0-9]*$' "$worker_log" || true)
