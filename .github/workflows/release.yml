@@ -913,6 +913,24 @@ jobs:
             echo "previous_sha256=$PREVIOUS_ASSET_SHA"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Require Tailscale OAuth credentials
+        env:
+          TS_OAUTH_CLIENT_ID_VALUE: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET_VALUE: ${{ secrets.TS_OAUTH_SECRET }}
+        run: |
+          if [[ -z "$TS_OAUTH_CLIENT_ID_VALUE" || -z "$TS_OAUTH_SECRET_VALUE" ]]; then
+            echo "ERROR: production environment requires TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET for Tailscale SSH access." >&2
+            exit 1
+          fi
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:octostore-ci
+          ping: ${{ secrets.DEPLOY_HOST }}
+
       - name: Deploy to production
         run: |
           scripts/require-stable-release-tag.sh "${{ github.event.client_payload.tag }}"
