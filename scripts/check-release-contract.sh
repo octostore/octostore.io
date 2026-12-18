@@ -49,7 +49,7 @@ require_immutable_actions() {
       echo "$file: action is not pinned to an immutable commit: $line" >&2
       exit 1
     fi
-  done < <(grep -E '^[[:space:]]*-[[:space:]]+uses:' "$file")
+  done < <(grep -E '^[[:space:]]*(-[[:space:]]+)?uses:' "$file")
 }
 
 while IFS= read -r workflow; do
@@ -342,6 +342,18 @@ for workflow in .github/workflows/release.yml .github/workflows/deploy.yml; do
   fi
   if [[ -z $verify_line || -z $delete_line || $verify_line -ge $delete_line ]]; then
     echo "$workflow: environment secret verification must precede repository secret deletion" >&2
+    exit 1
+  fi
+  require_text "$workflow" 'tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0'
+  require_text "$workflow" 'tags: tag:octostore-ci'
+  require_text "$workflow" 'TS_OAUTH_CLIENT_ID_VALUE: ${{ secrets.TS_OAUTH_CLIENT_ID }}'
+  require_text "$workflow" 'TS_OAUTH_SECRET_VALUE: ${{ secrets.TS_OAUTH_SECRET }}'
+  tailscale_line=$(grep -nF '      - name: Connect Tailscale' "$workflow" | cut -d: -f1)
+  ssh_deploy_line=$(grep -nF 'ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=yes' "$workflow" \
+    | tail -n 1 | cut -d: -f1)
+  if [[ -z $tailscale_line || -z $ssh_deploy_line \
+    || $ssh_setup_line -ge $tailscale_line || $tailscale_line -ge $ssh_deploy_line ]]; then
+    echo "$workflow: Connect Tailscale must run after SSH setup and before production SSH deploy" >&2
     exit 1
   fi
 done

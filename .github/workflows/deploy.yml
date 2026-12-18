@@ -272,6 +272,24 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           echo "${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
 
+      - name: Require Tailscale OAuth credentials
+        env:
+          TS_OAUTH_CLIENT_ID_VALUE: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET_VALUE: ${{ secrets.TS_OAUTH_SECRET }}
+        run: |
+          if [[ -z "$TS_OAUTH_CLIENT_ID_VALUE" || -z "$TS_OAUTH_SECRET_VALUE" ]]; then
+            echo "ERROR: production environment requires TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET for Tailscale SSH access." >&2
+            exit 1
+          fi
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:octostore-ci
+          ping: ${{ secrets.DEPLOY_HOST }}
+
       - name: Redeploy release to production
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
